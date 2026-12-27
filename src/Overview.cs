@@ -35,10 +35,10 @@ public partial class Dashboard
         var chartTitle = Col("* a", Pad(FitMetric(Txt(T("用量趋势", "Usage trend"), 16, Ink, true)), 0, 0, 8), switcher);
         var trend = PanelCard(Rows("36 *", chartTitle, Pad(chart, 0, 8)));
         var speedBar = new Border();
-        var summary = new Border();
+        var summary = new Border { MinHeight = 142 + Math.Max(0, FontScale - 1) * 72 };
         var dist = new Border();
         var high = new Border();
-        var main = Rows("142 a 282 18 a", summary, speedBar, Col("1.53* 18 1*", trend, new Grid(), dist), new Grid(), high);
+        var main = Rows("a a 282 18 a", summary, speedBar, Col("1.53* 18 1*", trend, new Grid(), dist), new Grid(), high);
         bool? tight = null;
         int shown = -1;
         void FitOverview()
@@ -50,10 +50,17 @@ public partial class Dashboard
                 main.RowDefinitions[2].Height = new GridLength(height);
             // The chart draws into the remaining star row. Resizing only changes
             // its drawing geometry, not the bucket totals or the selected interval.
-            if (tight != TightHero)
+            if (tight != TightHero && viewing is { } q)
             {
                 tight = TightHero;
-                summary.Child = Metrics();
+                // Read both windows once so the banner and rate line agree.
+                var limits = picked == null ? ActiveLimits() : new List<Limit>();
+                var other = MiniLimits.Tightest(limits.Where(x => !q.Same(x)), Now);
+                var pace = picked == null ? CurrentPace() : null;
+                var forecast = pace == null ? null : ForecastFor(q, limits, pace);
+                summary.Child = Metrics(q, other, pace, forecast);
+                speedBar.Child = period == 0 && pace != null && forecast != null ?
+                    Pad(PaceLine(pace, forecast), 0, 10, 0, 12) : new Grid { Height = 18 };
                 UpdateStatus();
             }
             int capacity = Math.Min(15, 3 + (int)Math.Max(0, (ViewHeight - 841 - extra - textRoom) / (47 + Math.Max(0, UiStyle.TextScale - 1) * 24)));
@@ -66,7 +73,6 @@ public partial class Dashboard
         void Fill()
         {
             chart.SetData(range, tariff, from, to, metric, Dark);
-            speedBar.Child = picked == null && period == 0 ? Pad(PaceLine(), 0, 12, 0, 12) : new Grid { Height = 18 };
             dist.Child = Composition(stats);
             tight = null;
             shown = -1;

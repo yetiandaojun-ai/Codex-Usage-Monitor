@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -11,42 +13,30 @@ namespace UsageDesk;
 public partial class Dashboard
 {
     TextBlock? syncLabel, priceLabel, remainingLabel, dailyCostLabel;
+    TextBlock? startMiniNote, alertStatusLabel, alertHint, emptyQuotaLabel, dailyBudgetLabel;
+    Button? startMiniToggle, alertConnection, surgeButton;
+    FrameworkElement? quotaSyncPicker, lowQuotaPicker, budgetEditor, alertSummary;
+    StackPanel? alertWindows;
+    List<Limit>? shownAlertWindows;
+    int shownLowLimit;
+    bool? shownLocalMode;
     TextBox? exchangeBox, budgetBox;
     string lastRateInput = "";
     // Keep uncommitted edits in this window only, including across theme and view rebuilds.
     string? rateDraft, budgetDraft;
-    long settingsScan = -1;
-    DateTime settingsDay;
-    object? settingsRows;
-    Tariff? settingsTariff;
     Action? clearRate, clearBudget;
 
     void UpdateSettingsStatus()
     {
         if (page != 4 || mini)
             return;
-        var q = Active();
+        UpdateConnectionSettings(HistoryOnly);
         if (syncLabel != null)
         {
             var pending = ready ? pendingText : T("正在建立用量索引…", "Indexing usage…");
-            syncLabel.Text = errors > 0 ? pending + " · " + N(errors) + T(" 处读取异常", " log errors") : pending;
-            syncLabel.Foreground = B(errors > 0 ? Warm : Sub);
-        }
-        if (remainingLabel != null)
-        {
-            remainingLabel.Text = q == null ? "—" : $"{q.Left:0.#}%";
-            remainingLabel.Foreground = B(q != null && prefs.LowLimit > 0 && q.Left <= prefs.LowLimit ? Warm : Ink);
-        }
-        if (dailyCostLabel != null && (lastCheck != settingsScan || settingsDay != DateTime.Today ||
-                !ReferenceEquals(currentRows, settingsRows) || !ReferenceEquals(tariff, settingsTariff)))
-        {
-            settingsScan = lastCheck;
-            settingsDay = DateTime.Today;
-            settingsRows = currentRows;
-            settingsTariff = tariff;
-            var current = ready && q != null ? ConfirmedToday() : null;
-            dailyCostLabel.Text = current == null ? "—" : Cash(current);
-            dailyCostLabel.Foreground = B(current != null && prefs.DailyBudget > 0 && current.Cash >= prefs.DailyBudget ? Warm : Ink);
+            syncLabel.Text = fetchFailed ? T("本机记录读取失败，正在重试。", "Local scan failed. Retrying.")
+                : errors > 0 ? pending + " · " + N(errors) + T(" 处读取异常", " log errors") : pending;
+            syncLabel.Foreground = B(fetchFailed || errors > 0 ? Warm : Sub);
         }
         if (priceLabel != null)
         {
@@ -60,6 +50,111 @@ public partial class Dashboard
             string value = AmountString(tariff.UsdCny);
             if (value != lastRateInput)
                 exchangeBox.Text = lastRateInput = value;
+        }
+    }
+    // Connection settings can change while this page stays open. Keep the editors
+    // and their drafts in place when switching to or from local history.
+    void UpdateConnectionSettings(bool localOnly)
+    {
+        UpdateAlertSummary(localOnly);
+        if (shownLocalMode == localOnly)
+            return;
+        shownLocalMode = localOnly;
+        if (startMiniToggle != null && startMiniNote != null)
+        {
+            startMiniToggle.IsEnabled = !localOnly;
+            startMiniNote.Text = localOnly
+                ? T("仅本机历史模式下暂停。启用额度查询后，下次启动时沿用原设置。", "Paused in local history mode. Your preference applies at the next start after quota sync is enabled.")
+                : T("下次启动时直接显示悬浮窗。仅本机历史模式下暂停。", "Open the floating window at startup. Paused in local history mode.");
+            startMiniNote.Foreground = B(localOnly ? Warm : Sub);
+        }
+        if (quotaSyncPicker != null)
+            quotaSyncPicker.IsEnabled = !localOnly;
+        if (lowQuotaPicker != null)
+            lowQuotaPicker.IsEnabled = !localOnly;
+        if (budgetEditor != null)
+            budgetEditor.IsEnabled = !localOnly;
+        if (surgeButton != null)
+            surgeButton.IsEnabled = !localOnly;
+        if (alertConnection != null)
+            alertConnection.Visibility = localOnly && prefs.LocalAccess ? Visibility.Visible : Visibility.Collapsed;
+        if (alertSummary != null)
+            alertSummary.Visibility = localOnly ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    void UpdateAlertSummary(bool localOnly)
+    {
+        if (dailyCostLabel == null || dailyBudgetLabel == null || alertStatusLabel == null || alertHint == null)
+            return;
+        var limits = localOnly || CheckingIdentity ? new List<Limit>() : ActiveLimits();
+        ShowAlertWindows(limits);
+        bool confirmed = ready && limits.Count > 0 && !accountOverlap;
+        bool snapshot = limits.Count > 0 && fallback;
+        string paused = T("提醒已暂停", "Alerts paused");
+        string status = localOnly ? T("仅本机历史", "Local history only")
+            : CheckingIdentity ? T("账号待确认", "Account unverified")
+            : limits.Count == 0 && offline ? T("未连接", "Offline")
+            : limits.Count == 0 ? getting ? T("正在同步额度", "Syncing quota") : T("额度未同步", "Quota unavailable")
+            : accountOverlap ? T("周期归属待确认", "Cycle ownership unclear")
+            : snapshot ? T("上次快照", "Last snapshot")
+            : !ready ? T("正在建立索引", "Indexing usage")
+            : alertError ?? (IsSample ? T("演示模式", "Demo") : T("已连接", "Connected"));
+        bool stopped = !confirmed || snapshot || alertError != null;
+        alertStatusLabel.Text = stopped ? status + " · " + paused : status;
+        alertStatusLabel.Foreground = B(stopped ? Warm : IsSample ? Sub : Teal);
+        alertHint.Text = localOnly
+            ? T("已保留额度、每日预算和异常提醒设置。启用额度查询并确认账号后生效。", "Quota, daily budget and unusual usage settings are retained. Alerts require quota sync and a verified account.")
+            : CheckingIdentity || accountOverlap ? T("账号或周期归属确认前，隐藏今日金额并暂停提醒。", "Daily costs are hidden and alerts are paused until the account and cycle are verified.")
+            : snapshot ? T($"上次额度同步于 {DateLabel(live?.Stamp ?? 0)}。同步恢复后再发送提醒。", $"Quota last synced on {DateLabel(live?.Stamp ?? 0)}. Alerts resume after a successful sync.")
+            : !confirmed ? T("获取当前账号的额度和本机用量后，才能发送提醒。", "Alerts require current account quota and local usage data.")
+            : IsSample ? T("演示数据仅用于预览，不发送 Windows 通知。", "Sample data only. No Windows notifications are sent.")
+            : T("助手运行时通过 Windows 系统通知提醒。", "Windows notifications are available while the app is running.");
+
+        // Use the same account/day cache as the notification check. A second
+        // scan-based cache can retain the previous account after a login change.
+        var current = confirmed ? ConfirmedToday() : null;
+        bool overBudget = current != null && prefs.DailyBudget > 0 && current.Cash >= prefs.DailyBudget;
+        dailyCostLabel.Text = current == null ? "—" : Cash(current);
+        dailyCostLabel.Foreground = B(overBudget ? Warm : Ink);
+        bool incomplete = fetchFailed || errors > 0;
+        dailyBudgetLabel.Text = current == null ? T("等待确认", "Awaiting data")
+            : incomplete ? T("本机记录可能不完整", "Usage may be incomplete")
+            : overBudget ? T("已达到提醒金额", "Budget reached")
+            : prefs.DailyBudget > 0 ? T("提醒金额 $", "Alert at $") + AmountString(prefs.DailyBudget)
+            : T("未开启每日提醒", "Daily alert off");
+        dailyBudgetLabel.Foreground = B(overBudget || incomplete ? Warm : Sub);
+    }
+
+    void ShowAlertWindows(List<Limit> limits)
+    {
+        if (alertWindows == null || emptyQuotaLabel == null)
+            return;
+        // Only rebuild the read-only rows when a reading expires, changes or
+        // crosses a newly selected threshold. Keep the input controls untouched.
+        limits.Sort((a, b) => a.Minutes.CompareTo(b.Minutes));
+        if (shownAlertWindows != null && shownLowLimit == prefs.LowLimit && shownAlertWindows.SequenceEqual(limits))
+            return;
+        shownAlertWindows = limits;
+        shownLowLimit = prefs.LowLimit;
+        alertWindows.Children.Clear();
+        emptyQuotaLabel.Visibility = limits.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        remainingLabel = emptyQuotaLabel;
+        foreach (var limit in limits)
+        {
+            bool exhausted = limit.Left <= 0;
+            bool low = exhausted || prefs.LowLimit > 0 && limit.Left <= prefs.LowLimit;
+            string tone = low ? Warm : Teal;
+            var label = MonitorRules.WindowLabel(limit);
+            var percent = Txt(limit.Left is > 0 and < .05 ? "<0.1%" : $"{limit.Left:0.#}%", 18, tone, true);
+            if (alertWindows.Children.Count == 0)
+                remainingLabel = percent;
+            var state = exhausted ? T("已用完", "Used up") : T("已达阈值", "Low");
+            var reset = T("重置 ", "Resets ") + DateLabel(limit.Reset);
+            var line = Col("1* .74* 1* 1.55*", FitMetric(Txt(label, 13, Ink, true)), End(FitMetric(percent)),
+                Pad(low ? FitMetric(Txt(state, 12, Warm, true)) : Bar(limit.Left / 100, Sea), 10, 0, 10),
+                End(FitMetric(Txt(reset, 12, exhausted ? Warm : Sub))));
+            AutomationProperties.SetName(line, $"{label} · {percent.Text} · " + (low ? state + " · " : "") + reset);
+            alertWindows.Children.Add(Pad(line, 0, 5));
         }
     }
     static string AmountString(decimal n) => n.ToString("0.####", US);
@@ -150,9 +245,10 @@ public partial class Dashboard
         note.LineHeight = Math.Ceiling(19 * FontScale);
         return note;
     }
-    Grid Setting(string label, string description, FrameworkElement field)
+    Grid Setting(string label, string description, FrameworkElement field) => Setting(label, PrefNote(description), field);
+    Grid Setting(string label, TextBlock description, FrameworkElement field)
     {
-        var words = Mid(Stack(Txt(label, 13.5, Ink, true), Pad(PrefNote(description), 0, 3)));
+        var words = Mid(Stack(Txt(label, 13.5, Ink, true), Pad(description, 0, 3)));
         return Pad(Col("* a", Pad(words, 0, 0, 9), Mid(field)), 0, 14, 0, 14);
     }
     Grid PrefHeading(string label, string icon, FrameworkElement? after = null, bool secondary = false)
@@ -174,10 +270,11 @@ public partial class Dashboard
     // Let the active control keep keyboard focus. Only the setting that changed is saved:
     // changing an interval must not reload either of the two amount editors.
     FrameworkElement InlineSetting(string label, string hint, string[] options, int[] values,
-        int current, Action<int> apply, bool alert = false)
+        int current, Action<int> apply, bool alert = false, string? pausedHint = null)
     {
         var selected = Array.IndexOf(values, current);
-        var note = PrefNote(selected < 0 ? T("当前值 ", "Current value ") + current + T("（自定义）", " (custom)") : hint);
+        string Description() => Array.IndexOf(values, current) < 0 ? T("当前值 ", "Current value ") + current + T("（自定义）", " (custom)") : hint;
+        var note = PrefNote(Description());
         var strip = Switcher(options, selected, i =>
         {
             int next = values[i];
@@ -215,7 +312,15 @@ public partial class Dashboard
                 }
             }
         }
-        return Pad(Stack(Col("a *", Txt(label, 13.5, Ink, true), End(Pad(note, 8))), Pad(strip, 0, 9)), 0, 5, 0, 8);
+        var setting = Pad(Stack(Col("a *", Txt(label, 13.5, Ink, true), End(Pad(note, 8))), Pad(strip, 0, 9)), 0, 5, 0, 8);
+        if (pausedHint != null)
+            setting.IsEnabledChanged += (_, _) =>
+            {
+                note.Text = setting.IsEnabled ? Description() : pausedHint;
+                note.Foreground = B(setting.IsEnabled ? Sub : Warm);
+                strip.Opacity = setting.IsEnabled ? 1 : .6;
+            };
+        return setting;
     }
 
     FrameworkElement AmountRow(bool rate)
@@ -256,7 +361,6 @@ public partial class Dashboard
                 budgetDraft = null;
             }
             bool saved = Save();
-            settingsScan = -1;
             value.Text = SavedValue();
             RefreshDraft();
             UpdateSettingsStatus();
@@ -265,7 +369,9 @@ public partial class Dashboard
             if (!rate)
                 CheckWarnings();
         }
-        var applied = Row(Icon("check", Teal, 15), Pad(Txt(T("已应用", "Applied"), 12, Sub), 3));
+        var appliedIcon = Icon("check", Teal, 15);
+        var appliedLabel = Txt("", 12, Sub);
+        var applied = Row(appliedIcon, Pad(appliedLabel, 3));
         applied.HorizontalAlignment = HorizontalAlignment.Right;
         Button save = null!;
         save = ActionButton(T("保存", "Save"), Accept, null, true);
@@ -284,8 +390,19 @@ public partial class Dashboard
             }
             else
                 budgetDraft = draft;
-            applied.Visibility = draft == null ? Visibility.Visible : Visibility.Collapsed;
-            save.Visibility = draft == null ? Visibility.Collapsed : Visibility.Visible;
+            bool paused = !rate && !value.IsEnabled;
+            bool off = !rate && prefs.DailyBudget == 0;
+            appliedIcon.Visibility = paused || off ? Visibility.Collapsed : Visibility.Visible;
+            appliedLabel.Text = paused ? draft == null ? T("已暂停", "Paused") : T("草稿", "Draft")
+                : off ? T("已关闭", "Off") : T("已应用", "Applied");
+            applied.Visibility = paused || draft == null ? Visibility.Visible : Visibility.Collapsed;
+            save.Visibility = paused || draft == null ? Visibility.Collapsed : Visibility.Visible;
+            if (paused)
+            {
+                note.Text = T("启用额度查询后可设置每日预算提醒。", "Enable quota sync to set a daily budget alert.");
+                note.Foreground = B(Warm);
+                return;
+            }
             note.Text = draft == null ? help : Valid(out _) ? T("按 Enter 保存，按 Esc 撤销。", "Enter to save, Esc to cancel.") : T($"请输入 {min} 至 {max} 的数值，最多四位小数。", $"Enter a value from {min} to {max}, up to 4 decimal places.");
             note.Foreground = B(draft == null ? Sub : Valid(out _) ? Purple : Warm);
         }
@@ -302,6 +419,8 @@ public partial class Dashboard
         else
             clearBudget = Cancel;
         value.TextChanged += (_, _) => RefreshDraft();
+        if (!rate)
+            value.IsEnabledChanged += (_, _) => RefreshDraft();
         value.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)
@@ -344,9 +463,12 @@ public partial class Dashboard
         var locale = Switcher(new[] { "简体中文", "English" }, English ? 1 : 0, i => SetLanguage(i == 1 ? "en-US" : "zh-CN", true));
         var region = Col("* a", Pad(Stack(Txt(T("界面语言", "Language"), 15, Ink, true), Pad(PrefNote(T("切换后立即生效，包括菜单和悬浮窗。", "Applies to the app, tray and floating window.")), 0, 5)), 0, 0, 15), Mid(locale));
         FrameworkElement Option(string label, string note, bool enabled, Action<bool> set) => Setting(label, note, Toggle(label, enabled, v => CommitChoice(() => set(v))));
+        var startMiniLabel = T("启动时显示悬浮窗", "Start in floating mode");
+        startMiniNote = PrefNote("");
+        startMiniToggle = Toggle(startMiniLabel, prefs.StartMini, b => CommitChoice(() => prefs.StartMini = b));
         var life = Stack(PrefHeading(T("启动与窗口", "Startup and window"), "mini",
             ActionButton(T("悬浮窗设置", "Floating window"), FloatSettings, "settings")), StartupSettingRow(), Divider(),
-            Option(T("启动时显示悬浮窗", "Start in floating mode"), T("下次启动时直接使用悬浮窗。", "Open the floating window when the app starts."), prefs.StartMini, b => prefs.StartMini = b), Divider(),
+            Setting(startMiniLabel, startMiniNote, startMiniToggle), Divider(),
             Option(T("关闭时最小化到托盘", "Close to tray"), T("关闭窗口后继续记录，可从托盘菜单退出。", "Keep monitoring when closed. Use the tray menu to quit."), prefs.CloseToTray, b => { prefs.CloseToTray = b; Header(); }));
         var data = Stack(PrefHeading(T("连接与隐私", "Connection and privacy"), "people",
             ActionButton(IsSample ? T("连接本机账号", "Connect to Codex") : T("连接设置", "Connection settings"), OpenSetup, "swap")),
@@ -380,9 +502,11 @@ public partial class Dashboard
             English ? new[] { "3 sec", "5 sec", "10 sec", "30 sec" } : new[] { "3 秒", "5 秒", "10 秒", "30 秒" },
             new[] { 3, 5, 10, 30 }, prefs.ScanSeconds, v => { prefs.ScanSeconds = v; nextScan = 0; }), 0, 13, 0, 17));
         sync.Children.Add(Divider());
-        sync.Children.Add(Pad(InlineSetting(T("账号额度查询", "Account quota"), T("从 Codex 同步额度", "Query Codex for the latest snapshot"),
+        quotaSyncPicker = InlineSetting(T("账号额度查询", "Account quota"), T("从 Codex 同步额度", "Query Codex for the latest snapshot"),
             English ? new[] { "1 min", "2 min", "5 min", "10 min" } : new[] { "1 分钟", "2 分钟", "5 分钟", "10 分钟" },
-            new[] { 60, 120, 300, 600 }, prefs.SyncSeconds, v => { prefs.SyncSeconds = v; nextPoll = Math.Min(nextPoll, Now + v); }), 0, 16, 0, 13));
+            new[] { 60, 120, 300, 600 }, prefs.SyncSeconds, v => { prefs.SyncSeconds = v; nextPoll = Math.Min(nextPoll, Now + v); },
+            pausedHint: T("仅本机历史 · 在「常规」的连接设置中启用额度查询", "Local history only. Enable quota sync in General → Connection settings."));
+        sync.Children.Add(Pad(quotaSyncPicker, 0, 16, 0, 13));
         syncLabel = PrefNote("");
         sync.Children.Add(Pad(Box(Col("24 *", Icon("info", Sub, 16), syncLabel), PanelTint, 10, 12), 0, 2));
         priceLabel = PrefNote("");
@@ -392,19 +516,33 @@ public partial class Dashboard
     }
     FrameworkElement AlertSettings()
     {
-        var low = InlineSetting(T("剩余额度提醒", "Low quota"), T("每个周期内同一阈值提醒一次", "Once per threshold per cycle"),
-            new[] { T("关闭", "Off"), "5%", "10%", "15%", "20%", "30%" }, new[] { 0, 5, 10, 15, 20, 30 }, prefs.LowLimit, v => prefs.LowLimit = v, true);
-        remainingLabel = Txt("—", 20, Ink, true);
+        lowQuotaPicker = InlineSetting(T("剩余额度提醒", "Low quota"), T("各周期分别判断，同一阈值每周期提醒一次", "Once per threshold per quota window"),
+            new[] { T("关闭", "Off"), "5%", "10%", "15%", "20%", "30%" }, new[] { 0, 5, 10, 15, 20, 30 }, prefs.LowLimit, v => prefs.LowLimit = v, true,
+            T("启用额度查询后可设置提醒", "Enable quota sync to set an alert"));
+        budgetEditor = AmountRow(false);
+        alertWindows = Stack();
+        shownAlertWindows = null;
+        emptyQuotaLabel = Txt("—", 20, Sub, true);
         dailyCostLabel = Txt("—", 20, Ink, true);
-        settingsScan = -1;
-        var checks = Col("* 1 *", Stack(Txt(T("当前剩余额度", "Remaining quota"), 12.5, Sub), Pad(remainingLabel, 0, 4)),
-             new Border { Background = B(Line) }, Pad(Stack(Txt(T("今日 API 等值", "Today's API estimate"), 12.5, Sub), Pad(dailyCostLabel, 0, 4)), 22));
-        var alertFoot = Stack(Box(checks, PanelTint, 10, 17), Pad(PrefNote(T("助手运行时通过 Windows 系统通知提醒。", "Windows notifications are available while the app is running.")), 0, 12));
-        var alerts = Stack(PrefHeading(T("额度和预算", "Quota and budget"), "wallet"),
-            Pad(low, 0, 14, 0, 16), Divider(), Pad(AmountRow(false), 0, 16, 0, 17), alertFoot);
-        var abnormal = Col("* a", Pad(Stack(Txt(T("异常消耗", "Unusual usage"), 15, Ink, true),
-            Pad(PrefNote(T("设置额度骤降、缓存命中率下降和提前耗尽提醒。", "Set thresholds for quota drops, cache misses and early depletion.")), 0, 5)), 0, 0, 20),
-            Mid(ActionButton(T("异常提醒", "Alert settings"), SurgeSettings, "pulse")));
+        dailyBudgetLabel = PrefNote("");
+        var quota = Stack(Txt(T("各周期剩余额度", "Remaining quota"), 12.5, Sub), alertWindows, Pad(emptyQuotaLabel, 0, 5));
+        var cost = Stack(FitMetric(Txt(T("今日 API 等值", "Today's API estimate"), 12.5, Sub)),
+            Pad(FitMetric(dailyCostLabel), 0, 4), Pad(dailyBudgetLabel, 0, 2));
+        alertSummary = Box(Col("2.45* 1 *", Pad(quota, 0, 0, 16), new Border { Background = B(Line) }, Pad(cost, 16)), PanelTint, 10, 16);
+        alertStatusLabel = PrefNote("");
+        alertStatusLabel.FontWeight = FontWeights.SemiBold;
+        var status = Mid(Box(alertStatusLabel, PanelTint, 7));
+        status.MaxWidth = 310 * FontScale;
+        status.Padding = Sp(10, 4, 10, 4);
+        alertHint = PrefNote("");
+        alertConnection = ActionButton(T("连接设置", "Connection settings"), OpenSetup, "swap");
+        var hint = Col("22 * a", Icon("info", Sub, 15), Pad(alertHint, 0, 0, 8), alertConnection);
+        var alerts = Stack(PrefHeading(T("额度和预算", "Quota and budget"), "wallet", status),
+            Pad(alertSummary, 0, 10), Pad(hint, 0, 10), Pad(lowQuotaPicker, 0, 18, 0, 16), Divider(), Pad(budgetEditor, 0, 13));
+        surgeButton = ActionButton(T("异常提醒", "Alert settings"), SurgeSettings, "pulse");
+        var abnormal = Col("* a", Pad(Stack(PrefHeading(T("异常消耗", "Unusual usage"), "pulse", secondary: true),
+            Pad(PrefNote(T("连接账号后，监测额度骤降、缓存命中率下降和提前耗尽。", "Monitor quota drops, cache misses and early depletion for a connected account.")), 0, 4)), 0, 0, 20),
+            Mid(surgeButton));
         return Stack(PanelCard(alerts, 20), Pad(PanelCard(abnormal, 20), 0, 18));
     }
     UIElement Settings()
@@ -415,6 +553,7 @@ public partial class Dashboard
             section.Visibility = grid.Children.Count == settingsPage ? Visibility.Visible : Visibility.Collapsed;
             grid.Children.Add(section);
         }
+        shownLocalMode = null;
         UpdateSettingsStatus();
         return Pad(grid, 1, 0, 1, 16);
     }

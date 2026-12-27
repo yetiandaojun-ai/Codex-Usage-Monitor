@@ -53,6 +53,7 @@ public partial class Dashboard
         if (Paths.LocalEnabled || !IsSample)
             throw new InvalidOperationException("Preview requires sample data.");
         PanelShot("-welcome", SetupContent(() => { }));
+        CheckWelcomeSetup(PanelShot);
         Render(true);
         await Shot("");
         DrawCard(path + "-share.png");
@@ -379,10 +380,18 @@ public partial class Dashboard
         await Shot("-limits-hero");
         Go(7);
         await Shot("-limits");
+        await CheckFrontEnd(path, Shot, PanelShot, weekly, exhausted);
         Go(0);
         ToggleMini();
         Check(miniDisplayed == exhausted, "short exhausted limit controls the mini countdown");
         await Shot("-limits-mini");
+        SetMiniMode(2);
+        await Shot("-limits-accounts");
+        offline = true;
+        Render(true);
+        await Shot("-limits-snapshot");
+        offline = false;
+        SetMiniMode(0);
         liveWindows = savedLimits;
         Render(true);
         await Shot("-mini");

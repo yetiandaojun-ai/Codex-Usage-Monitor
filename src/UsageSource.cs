@@ -36,13 +36,22 @@ internal sealed class LocalUsageSource : IUsageSource
 internal sealed class ExampleUsageSource : IUsageSource
 {
     readonly SampleWorkspace data;
+    internal bool LocalOnly
+    {
+        get; set;
+    }
+    // A preview can complete a synthetic response during a window rollover.
+    internal Task<(Limit Reading, string? Identity, List<Limit> Windows)>? PendingRead
+    {
+        get; set;
+    }
     public ExampleUsageSource(long now) => data = SampleWorkspace.Create(now);
     public Journal OpenJournal() => new(data);
     public long LoginVersion() => 0;
     public Task<(Limit Reading, string? Identity, List<Limit> Windows)> ReadQuota(CancellationToken stop, string salt)
     {
         stop.ThrowIfCancellationRequested();
-        return Task.FromResult<(Limit, string?, List<Limit>)>((data.Active, "sample-01", new() { data.Active }));
+        return PendingRead ?? Task.FromResult<(Limit, string?, List<Limit>)>((data.Active, "sample-01", new() { data.Active }));
     }
     public Dictionary<string, string> ReadTitles() => new(data.Titles);
     public void SeedOthers(AccountLedger accounts)

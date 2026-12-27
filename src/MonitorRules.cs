@@ -176,6 +176,11 @@ public partial class Dashboard
         if (tray == null)
             return;
         string state = fallback ? T(" · 快照", " · Cached") : "";
+        if (CheckingIdentity)
+        {
+            tray.Text = T("Codex · 正在核实登录账号", "Codex · Verifying sign-in");
+            return;
+        }
         if (q == null)
         {
             tray.Text = HistoryOnly ? T("Codex · 仅本机历史", "Codex · Local history only") : T("Codex · 等待额度同步", "Codex · Waiting for quota");

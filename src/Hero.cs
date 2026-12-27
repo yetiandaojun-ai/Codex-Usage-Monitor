@@ -115,18 +115,23 @@ public partial class Dashboard
     };
 
     string QuotaInk(double left) => left <= 10 ? "#FF997C" : left <= 20 ? "#FFCB79" : "#58E6CE";
-    FrameworkElement Dial(double? value, double size, bool tiny = false)
+    static string QuotaPercent(double value) => value switch
     {
-        string accent = QuotaInk(value ?? 100);
+        > 0 and < .1 => "<0.1%",
+        > 99.9 and < 100 => ">99.9%",
+        _ => $"{value:0.#}%"
+    };
+    FrameworkElement Dial(Limit window, double size)
+    {
+        double value = window.Left;
+        string accent = QuotaInk(value);
         var g = new Grid { Width = size, Height = size, VerticalAlignment = VerticalAlignment.Center };
-        g.Children.Add(new SegmentedDial(value ?? 0, accent, "#49D1DDEF"));
-        var number = Txt(value == null ? "—" : $"{value:0.#}%", tiny ? 18 : value >= 100 ? 24 : 27, W, true);
-        if (value <= 20)
-            number.Foreground = B(accent);
-        var legend = Txt(T("剩余", "left"), tiny ? 11 : 12, "#D6E2F1");
+        g.Children.Add(new SegmentedDial(value, accent, "#49D1DDEF"));
+        var number = Txt(QuotaPercent(value), value >= 100 ? 24 : 27, value <= 20 ? accent : W, true);
+        var legend = Txt(T("剩余", "left"), 12, "#D6E2F1");
         number.HorizontalAlignment = legend.HorizontalAlignment = HorizontalAlignment.Center;
         var content = FitMetric(Stack(number, legend));
-        content.MaxWidth = size - (tiny ? 22 : 29);
+        content.MaxWidth = size - 26;
         content.HorizontalAlignment = HorizontalAlignment.Center;
         g.Children.Add(content);
         return g;
@@ -145,70 +150,94 @@ public partial class Dashboard
         string name = MonitorRules.WindowLabel(window);
         if (window.Left == 0)
             return T($"{name}已耗尽", $"{name} quota exhausted");
-        string left = window.Left < .1 ? "<0.1%" : $"{window.Left:0.#}%";
+        string left = QuotaPercent(window.Left);
         return T($"{name}剩余 {left}", $"{name} · {left} left");
     }
-    FrameworkElement Metrics()
+    FrameworkElement HeroQuota(Limit q, Limit? other, Pace? pace, QuotaForecast? forecast)
+    {
+        const string secondary = "#D0DDF2", amber = "#FFCB79";
+        bool past = picked != null;
+        bool snapshot = forecast?.Snapshot == true;
+        var scope = MonitorRules.WindowLabel(q);
+        string used = T($"已用 {QuotaPercent(q.Used)}", $"{QuotaPercent(q.Used)} used");
+        string stamp = T("最后记录  ", "Last reading  ") + DateLabel(q.Stamp);
+        string hint = OtherQuotaLabel(q) + " · " + used + "\n" + (past ? stamp : ResetLabel(q));
+        clock = null;
+        StackPanel Countdown() => Row(Icon("time", secondary, 13), Pad(clock = Txt(Duration(q.Reset - Now), 12, secondary), 5));
+        var details = Stack();
+        void Add(UIElement row, double gap = 0) => details.Children.Add(Pad(FitMetric(row), 0, gap));
+        if (past)
+        {
+            Add(Row(Txt(scope, 14, W, true), Pad(Txt(used, 12.5, secondary), 8)));
+            Add(Txt(T("历史周期 · 末次快照", "Past cycle · Final reading"), 13, W, true), 6);
+            Add(Txt(stamp, 12, secondary), 6);
+        }
+        else if (other != null)
+        {
+            // Keep the dial and its live countdown tied to the accounting cycle.
+            var title = Row(Txt(scope, 14, W, true));
+            if (snapshot)
+                title.Children.Add(Pad(Txt(SnapshotStatus(offline, fetchFailed), 12, amber, true), 8));
+            else if (q.Left == 0)
+                title.Children.Add(Pad(Txt(T("已耗尽", "Exhausted"), 12.5, QuotaInk(0), true), 8));
+            else
+                title.Children.Add(Pad(Countdown(), 10));
+            Add(title);
+            Add(Txt(ResetLabel(q), 12, secondary), 3);
+            details.Children.Add(Pad(new Border { Height = 1, Background = B("#35FFFFFF") }, 0, 8, 0, 7));
+            Add(Txt(OtherQuotaLabel(other), 13, QuotaInk(other.Left), true));
+            Add(Txt(ResetLabel(other), 12, secondary), 3);
+            hint += "\n" + OtherQuotaLabel(other) + " · " + ResetLabel(other);
+        }
+        else
+        {
+            Add(Row(Txt(scope, 14, W, true), Pad(Txt(used, 12.5, secondary), 8)));
+            string estimate = snapshot ? SnapshotStatus(offline, fetchFailed) :
+                q.Left == 0 ? T("额度已耗尽", "Quota exhausted") :
+                pace?.TokensLeft is { } n ? T($"约可用 {Num(n)} Token", $"≈ {Num(n)} tokens left") : T("等待更多用量记录", "Awaiting data");
+            Add(Txt(estimate, 13, snapshot ? amber : q.Left == 0 ? QuotaInk(0) : W, true), 5);
+            Add(Txt(ResetLabel(q), 12, secondary), 9);
+            Add(snapshot ? Txt(stamp, 12, secondary) : Countdown(), 2);
+        }
+        var layout = Col("a * a", Dial(q, TightHero ? 87 : 99),
+            Pad(Mid(details), TightHero ? 12 : 16), past ? new Grid() : Pad(Icon("next", secondary, 14), 4));
+        if (past)
+            return Tip(layout, hint);
+        if (forecast is { Paused: false } or { Snapshot: true })
+            hint += "\n" + forecast.Title + " · " + forecast.Detail;
+        if (forecast is { Paused: false } && pace != null)
+            hint += "\n" + pace.Hint;
+        if (q.Cards is { } cards)
+            hint += "\n" + T($"可用重置卡 {cards} 张", $"Reset credits available  {cards}");
+        var open = ButtonEl(layout, OpenSpeed, T("查看额度监测", "Open quota monitor") + "\n" + hint, Clear, 6, 8);
+        open.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        open.Resources["HoverBrush"] = B("#29FFFFFF");
+        open.Resources["FocusBrush"] = B(W);
+        return open;
+    }
+    FrameworkElement Metrics(Limit q, Limit? other, Pace? pace, QuotaForecast? forecast)
     {
         var t = stats;
-        var q = viewing;
-        bool past = picked != null;
         bool tight = TightHero;
         var hero = new Grid();
         hero.Children.Add(new BannerSurface(Dark));
         string secondary = "#D0DDF2", strong = "#F7FBFF";
         var glyph = PlotTheme.Blend(UiStyle.Accent, Colors.White, .61).ToString();
-        var forecast = past ? null : CurrentPace();
-        var estimate = forecast?.TokensLeft is { } remaining
-            ? T("约可用 " + Num(remaining) + " Token", "~" + Num(remaining) + " tokens left")
-            : T("等待更多用量记录", "Awaiting data");
-        var next = q == null ? T("等待额度同步", "Syncing quota")
-            : past ? T("最后记录  ", "Last seen  ") + DateLabel(q.Stamp)
-            : T($"{q.Reset.Local():MM/dd HH:mm} 重置", $"Resets {q.Reset.Local():MM/dd HH:mm}");
-        string label = past ? T("历史" + (q?.Period ?? "额度"), "Past quota")
-            : q == null ? T("本周额度", "Quota") : MonitorRules.WindowLabel(q);
-        clock = Txt("", 12, secondary);
-        var used = q == null ? "" : T($"已用 {q.Used:0.#}%", $"{q.Used:0.#}% used");
-        var description = offline && !past ? T("上次同步  ", "Synced  ") + DateLabel(q?.Stamp ?? 0)
-            : past ? T("上次同步的快照", "Last snapshot") : estimate;
-        // Only the primary window drives the dial, forecast and accounting.
-        // Surface the tightest other constraint instead of a misleading forecast.
-        var windows = past || q == null ? null : ActiveLimits();
-        var other = windows is { Count: > 1 } && windows[0].Same(q) ? windows.Skip(1).MinBy(x => x.Left) : null;
-        UIElement detail = Txt(description, 12.5, strong);
-        string otherHint = "";
-        if (other != null)
-        {
-            string title = OtherQuotaLabel(other);
-            string color = QuotaInk(other.Left);
-            otherHint = title + T($"，{other.Reset.Local():MM/dd HH:mm} 重置", $". Resets {other.Reset.Local():MM/dd HH:mm}");
-            if (offline)
-                otherHint += "\n" + description;
-            detail = ButtonEl(Row(Txt(title, 13, color, true), Pad(Icon("next", color, 13), 3)),
-                OpenSpeed, otherHint + "\n" + T("查看额度监测", "Open quota monitor"), Clear, 0, 1);
-        }
-        var text = Mid(Stack(
-            FitMetric(Row(Txt(label, 14, W, true), Pad(Txt(used, 12.5, secondary), 8))),
-            Pad(FitMetric(detail), 0, 5),
-            Pad(FitMetric(Txt(next, 12, secondary)), 0, 10),
-            past ? FitMetric(Txt(T("非当前周期", "Past cycle"), 12, secondary)) : Pad(FitMetric(Row(Icon("time", secondary, 13), Pad(clock, 5))), 0, 2)));
-        var cardHint = q?.Cards is { } cards ? T($" 可用重置卡 {cards} 张", $" Reset credits available {cards}") : "";
-        var quota = Tip(Col("a *", Mid(Dial(q?.Left, tight ? 86 : 99)), Pad(text, tight ? 12 : 16)),
-            (other == null ? "" : otherHint + "\n" + label + "  ") + next + "\n" +
-            (past ? T("该周期的最后一次额度记录", "Last reading for this cycle") : estimate) + "\n" + forecast?.Hint + cardHint);
+        var quota = HeroQuota(q, other, pace, forecast);
+        string scope = other != null && period == 0 ? MonitorRules.WindowLabel(q) + " · " : "";
         var hit = Txt(t.Hit == null ? T("无输入", "No input") : T("命中 " + Pct(t.Hit), Pct(t.Hit) + " cached"), 12.3, "#75EDD8", true);
-        var use = Stack(FitMetric(Row(Icon("token", glyph, 17), Pad(Txt(T("Token 总量", "Total tokens"), 13.5, secondary, true), 7))),
+        var use = Stack(FitMetric(Row(Icon("token", glyph, 17), Pad(Txt(scope + T("Token 总量", "Total tokens"), 13.5, secondary, true), 7))),
             Pad(FitMetric(Txt(Num(t.All), tight ? 26 : 30, W, true)), 0, 6, 0, 7),
             FitMetric(Row(Txt(N(t.Calls) + T(" 次请求", t.Calls == 1 ? " request" : " requests"), 12.2, secondary), Pad(Dot("#92ACCE", 3), 7, 0, 7), hit)));
         var converted = t.Unpriced > 0 ? T($"{N(t.Unpriced)} 笔未计价", $"{N(t.Unpriced)} unpriced") : Converted(t);
         var costHint = T("按本机记录估算，实际扣款请查看账单。", "An estimate of local usage. Check your bill for actual charges.");
         if (t.Unpriced > 0)
             costHint += T("\n仅含已计价请求。", "\nPriced requests only.") + " " + Converted(t);
-        var usd = Stack(FitMetric(Row(Icon("wallet", glyph, 17), Pad(Txt(T("API 等值", "Est. API cost"), 13.5, secondary, true), 7))),
+        var usd = Stack(FitMetric(Row(Icon("wallet", glyph, 17), Pad(Txt(scope + T("API 等值", "Est. API cost"), 13.5, secondary, true), 7))),
             Pad(FitMetric(Txt(Cash(t), tight ? 26 : 30, W, true)), 0, 6, 0, 7),
             FitMetric(Txt(converted, 12.8, strong)));
         Border LineIn() => new Border { Background = B("#45FFFFFF"), Height = 80, Width = 1, VerticalAlignment = VerticalAlignment.Center };
-        var main = Col("1.34* 1 1.08* 1 1*", Pad(quota, tight ? 13 : 21, 0, tight ? 10 : 16), LineIn(),
+        var main = Col("1.4* 1 1.08* 1 1*", Pad(quota, tight ? 8 : 15, 0, tight ? 7 : 10), LineIn(),
             Tip(Pad(Mid(use), tight ? 14 : 23, 0, tight ? 10 : 14), T($"{N(t.All)} Token\n缓存读取占总输入的 {Pct(t.Hit)}", $"{N(t.All)} tokens\nCache hit rate {Pct(t.Hit)}")),
             LineIn(), Tip(Pad(Mid(usd), tight ? 14 : 23, 0, 12), costHint + T("\n参考汇率 ", "\nUSD to CNY rate ") + tariff.UsdCny));
         hero.Children.Add(main);

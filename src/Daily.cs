@@ -265,14 +265,10 @@ public partial class Dashboard
                 var u = Totals.Sum(part, tariff, now, 0);
                 box.Children.Add(Pad(Divider(), 0, 12));
                 var row = Col("1* 1.5* .9* 1* 1* 24", FitMetric(Txt(PlanLabel(q.Plan), 13, Ink, true)), FitMetric(Txt(T("重置 ", "Reset ") + DateLabel(q.Reset), 12, Sub)), End(Txt(N(u.Calls) + T(" 笔", " req."), 12)), End(Txt(Num(u.All), 13, Ink, true)), End(Txt(Cash(u), 13, Purple, true)), End(Icon("next", Sub, 14)));
-                box.Children.Add(FullRow(row, () =>
-                {
-                    priorWindow = picked;
-                    priorPeriod = period;
-                    picked = SameView(q, Active()) ? null : q;
-                    period = 0;
-                    Zoom(AccountRange.Midnight(date, TimeZoneInfo.Local), AccountRange.Midnight(date.AddDays(1), TimeZoneInfo.Local));
-                }, T("查看此周期在当天的会话", "View this cycle’s sessions on the selected day"), 51));
+                var hint = T($"查看 {PlanLabel(q.Plan)} 在 {title} 的会话 · 周期重置 {DateLabel(q.Reset)}",
+                    $"View {PlanLabel(q.Plan)} sessions on {title} · Resets {DateLabel(q.Reset)}");
+                box.Children.Add(FullRow(row, () => Zoom(AccountRange.Midnight(date, TimeZoneInfo.Local),
+                    AccountRange.Midnight(date.AddDays(1), TimeZoneInfo.Local), q), hint, 51));
             }
             if (set.Count == 0)
                 box.Children.Add(Pad(Empty(T(DayName + " 在这一天没有可计入的请求。", "No requests on this date for " + DayName + ".")), 0, 14));

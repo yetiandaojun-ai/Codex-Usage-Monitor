@@ -132,21 +132,25 @@ public partial class Dashboard
         headerAccount = null;
         if (page < 3)
         {
-            headerAccount = Txt(ViewAccountLabel(), 12.5, Purple, true);
+            headerAccount = Txt(HeaderAccountName, 12.5, Purple, true);
             headerAccount.MaxWidth = English && FontScale > 1.1 ? 110 : 140;
             headerAccount.ToolTip = headerAccount.Text;
             var accountsLink = ButtonEl(Row(Icon("people", Purple, 15), Pad(headerAccount, 6), Pad(Icon("next", Purple, 12), 5)), ShowAccounts, T("查看账号用量", "View accounts"), Tint, 9, 5);
             middle.Children.Add(Pad(accountsLink, 13));
         }
-        netStatus = Txt(T("连接中", "Connecting"), 12.5, Sub);
+        netStatus = Txt("", 12, Sub, true);
         syncDot = Dot(Teal, 7);
-        var status = ButtonEl(Row(syncDot, Pad(netStatus, 7)), IsSample ? OpenSetup : Diagnostics, IsSample ? T("当前使用模拟数据，点击启动本机模式", "Using sample data. Click to launch local mode.") : T("查看同步详情", "Sync details"), Clear, 6, 5);
-        var tools = Row(status, Pad(Tool("refresh", T("刷新额度和用量   F5", "Refresh quota and usage   F5"), Manual), 4), Pad(Tool(Dark ? "sun" : "moon", Dark ? T("切换浅色", "Light mode") : T("切换深色", "Dark mode"), StyleToggle), 4),
+        syncBadge = ButtonEl(Row(syncDot, Pad(netStatus, 7)), IsSample || HistoryOnly ? OpenSetup : Diagnostics,
+            HistoryOnly ? T("打开连接设置", "Connection settings") :
+            IsSample ? T("当前使用模拟数据，点击启动本机模式", "Using sample data. Click to launch local mode.") : T("查看同步详情", "Sync details"), Light, 10, 5);
+        refreshButton = Tool("refresh", RefreshText, Manual);
+        ToolTipService.SetShowOnDisabled(refreshButton, true);
+        var tools = Row(syncBadge, Pad(refreshButton, 7), Pad(Tool(Dark ? "sun" : "moon", Dark ? T("切换浅色", "Light mode") : T("切换深色", "Dark mode"), StyleToggle), 4),
             Pad(Tool("pin", Topmost ? T("取消置顶", "Unpin") : T("窗口置顶", "Always on top"), Pin, null, Topmost), 4),
             Pad(new Border { Width = 1, Height = 16, Background = B(Line) }, 13, 0, 11),
             Tool("minus", T("收起到系统托盘", "Minimize to tray"), Hide), Pad(Tool(WindowState == WindowState.Maximized ? "restore" : "max", WindowState == WindowState.Maximized ? T("还原窗口", "Restore") : T("最大化", "Maximize"), Maximize), 5),
             Pad(Tool("close", prefs.CloseToTray ? T("收起到托盘", "Hide in tray") : T("退出助手", "Exit"), Close), 5));
-        header.Child = Pad(Draggable(Col("* a", middle, tools)), 15, 0, 12, 0);
+        header.Child = Pad(Draggable(Col("* a", FitMetric(middle), tools)), 15, 0, 12, 0);
         UpdateStatus();
     }
     void Sidebar()
@@ -158,10 +162,16 @@ public partial class Dashboard
             int p = i;
             bool selected = page == i;
             string fg = selected ? Purple : Dark ? "#BDCAE0" : "#495972";
-            if (i == 4)
-                panel.Children.Add(Pad(Divider(), 7, 10, 7, 15));
+            if (i is 5 or 4)
+                panel.Children.Add(Pad(Divider(), 7, 6, 7, 8));
             var mark = Icon(icons[i], fg, 19);
-            var c = ButtonEl(compactNav ? mark : Row(mark, Pad(Txt(Pages[i], 14, fg, selected), 11)), () => SelectPage(p), Pages[i], selected ? Tint : Clear, compactNav ? 0 : 15, 0);
+            FrameworkElement item = compactNav ? mark : Row(mark, Pad(Txt(Pages[i], 14, fg, selected), 11));
+            if (selected && !compactNav)
+            {
+                var accent = new Border { Background = B(Purple), Width = 3, Height = 18, CornerRadius = new CornerRadius(1.5) };
+                item = Row(accent, Pad(item, 8));
+            }
+            var c = ButtonEl(item, () => SelectPage(p), Pages[i], selected ? Tint : Clear, compactNav ? 0 : selected ? 4 : 15, 0);
             if (!compactNav)
                 c.ToolTip = null;
             c.Height = 41;
@@ -176,18 +186,24 @@ public partial class Dashboard
         meterLabel = Txt(MeasurementText, 12.5, active ? Teal : Purple, true);
         var sym = Icon(active ? "time" : "play", active ? Teal : Purple, 18);
         measureButton = ButtonEl(compactNav ? sym : Row(sym, Pad(meterLabel, 6)), () => OpenMeasurement(), MeasurementText + T(" · 统计同一周期所有本机请求", " · Includes every local request in this cycle"), active ? Aqua : Tint, compactNav ? 0 : 7, 10);
+        if (HistoryOnly)
+        {
+            measureButton = ButtonEl(compactNav ? Icon("settings", Purple, 18) :
+                Row(Icon("settings", Purple, 17), Pad(Txt(T("连接设置", "Connection"), 12.5, Purple, true), 7)),
+                OpenSetup, T("连接 Codex 后可使用账号额度和计量", "Connect Codex to view quotas and use timers"), Tint, 6, 10);
+        }
         var miniSym = Icon("mini", Sub, 17);
         var m = ButtonEl(compactNav ? miniSym : Row(miniSym, Pad(Txt(T("迷你悬浮窗", "Floating window"), 13, Ink), 9)), ToggleMini, T("迷你悬浮窗   Ctrl+M", "Floating window   Ctrl+M"), Card, compactNav ? 0 : 8, 9);
         m.BorderThickness = new Thickness(1);
         m.BorderBrush = B(Line);
         plan = Txt(Active()?.Title ?? "Codex", 13, Ink, true);
         var badge = Box(Icon("pulse", Teal, 19), Aqua, 11, 8);
-        var a = ButtonEl(compactNav ? badge : Row(badge, Pad(Stack(plan, Txt(T("用量助手  3.3.0", "Monitor  3.3.0"), 11.5, Sub)), 9)), Diagnostics, T("套餐与同步状态", "Plan and sync status"), Clear, 4, 3);
+        var a = ButtonEl(compactNav ? badge : Row(badge, Pad(Stack(plan, Txt(T("用量助手  3.3.1", "Monitor  3.3.1"), 11.5, Sub)), 9)), Diagnostics, T("套餐与同步状态", "Plan and sync status"), Clear, 4, 3);
         a.HorizontalContentAlignment = compactNav ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         var navigator = new ScrollViewer { Content = panel, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, Focusable = false };
         navigator.SizeChanged += (_, _) =>
         {
-            double step = Math.Clamp(Math.Floor((navigator.ActualHeight - 15) / Pages.Length), 29, 49);
+            double step = Math.Clamp(Math.Floor((navigator.ActualHeight - 30) / Pages.Length), 29, 49);
             foreach (UIElement el in panel.Children)
             {
                 if (el is Button item)
@@ -210,6 +226,7 @@ public partial class Dashboard
     {
         footer = Txt("", 11.5, Sub);
         statusMsg = Txt("", 11.5, Sub);
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(statusMsg, System.Windows.Automation.AutomationLiveSetting.Polite);
         var open = ButtonEl(Col("* a", statusMsg, Pad(Icon("info", Sub, 14), 6)), Diagnostics, T("查看同步和计价状态", "Sync and pricing status"), Clear, 4, 4);
         open.HorizontalAlignment = HorizontalAlignment.Right;
         return Pad(Col("1.1* 14 *", Col("a *", Icon("time", Sub, 13), Pad(footer, 6)), new Grid(), open), 23, 0, 18);
@@ -223,8 +240,9 @@ public partial class Dashboard
     FrameworkElement SyncDetails(Action close, Action reload)
     {
         var q = Active();
-        var head = Col("* a", Row(Mid(Mark()), Pad(Stack(Txt(T("数据同步", "Data sync"), 17, Ink, true), Txt(T("Codex 用量助手  3.3.0", "Codex Usage Monitor  3.3.0"), 12, Sub)), 10)),
-            Chip(q == null ? T("未同步", "Not synced") : offline ? T("上次同步", "Last sync") : getting ? T("更新中", "Updating") : T("已连接", "Connected"), fallback ? Warm : Teal, fallback ? Light : Aqua));
+        var badge = ConnectionBadge(q);
+        var head = Col("* a", Row(Mid(Mark()), Pad(Stack(Txt(T("数据同步", "Data sync"), 17, Ink, true),
+            Txt(T("Codex 用量助手  3.3.1", "Codex Usage Monitor  3.3.1"), 12, Sub)), 10)), Chip(badge.Text, badge.Color, badge.Fill));
         var panel = Stack(head);
         FrameworkElement Stat(string label, string value, string? color = null)
         {
@@ -233,26 +251,33 @@ public partial class Dashboard
             num.TextAlignment = TextAlignment.Right;
             return Pad(Col("125 *", Txt(label, 12.5, Sub), End(num)), 0, 5);
         }
-        var status = Stack(Stat(T("账户额度", "Quota"), q == null ? T("等待确认", "Pending") : q.Title + T("   ·   剩余 ", "   ·   Left ") + q.Left.ToString("0.#") + "%"),
-            Stat(T("最后一次同步", "Last sync"), live == null ? "—" : DateLabel(live.Stamp)),
-            Stat(T("预计重置", "Next reset"), q == null ? "—" : q.Reset.Local().ToString("yyyy/MM/dd  HH:mm:ss")));
+        var status = Stack(Stat(T("账号额度", "Quota"), HistoryOnly ? T("仅本机历史", "Local history only") :
+            CheckingIdentity ? T("身份待确认", "Account unverified") : q?.Title ?? T("等待同步", "Waiting for sync")),
+            Stat(T("上次额度同步", "Last quota sync"), live == null || CheckingIdentity ? "—" : DateLabel(live.Stamp)));
+        if (!HistoryOnly && !CheckingIdentity)
+            foreach (var window in ActiveLimits().OrderBy(x => x.Minutes))
+                status.Children.Add(Stat(MonitorRules.WindowLabel(window),
+                    T($"剩余 {window.Left:0.#}% · {DateLabel(window.Reset)} 重置", $"{window.Left:0.#}% left · Resets {DateLabel(window.Reset)}"),
+                    window.Left <= prefs.LowLimit ? Warm : Teal));
         panel.Children.Add(Pad(PanelCard(status, 14), 0, 14));
         var logs = Stack(Stat(T("本机检查", "Local scan"), DateLabel(lastCheck)),
             Stat(T("最近计入", "Latest request"), currentSum.Latest > 0 ? DateLabel(currentSum.Latest) : T("本轮暂无记录", "No records this cycle")),
-            Stat(T("待确认记录", "Pending records"), pendingText, unknown > 0 ? Warm : Teal), Stat(T("日志读取异常", "Log errors"), errors + T(" 处", " errors"), errors > 0 ? Warm : Ink));
+            Stat(T("待确认记录", "Pending records"), pendingText, unknown > 0 ? Warm : Teal), Stat(T("日志读取状态", "Local logs"), fetchFailed ? T("读取失败，正在重试", "Read failed · Retrying") :
+                errors > 0 ? T($"{N(errors)} 处异常", $"{N(errors)} errors") : T("正常", "OK"), HasReadIssue ? Warm : Teal));
         panel.Children.Add(Pad(PanelCard(logs, 14), 0, 10));
         var rates = Stack(Stat(T("价格表", "Rate card"), (tariff.UsingEmbedded ? T("内置", "Built-in") : T("本地", "Local")) + "  ·  " + tariff.Date + "  ·  " + tariff.Models.Count + T(" 种模型", " models")),
            Stat(T("参考汇率", "Exchange rate"), "USD / CNY    " + tariff.UsdCny.ToString("0.####", US)),
            Stat(T("暂未定价", "Unpriced"), N(stats.Unpriced) + T(" 笔", " requests"), stats.Unpriced > 0 ? Warm : Ink));
         panel.Children.Add(Pad(PanelCard(rates, 14), 0, 10));
-        var message = (q == null ? T("请检查 Codex 登录状态，或查看本机周期历史。\n", "Check your Codex sign-in or browse local cycles.\n") : "") +
+        var message = (HistoryOnly ? T("仅扫描本机记录。可在连接设置中启用账号额度查询。\n", "Local logs only. Enable quota lookup in Connection settings.\n") :
+                    CheckingIdentity ? T("请在 Codex 中确认登录账号后重新同步。\n", "Verify sign-in in Codex and retry.\n") : q == null ? T("请检查 Codex 登录状态，或查看本机周期历史。\n", "Check your Codex sign-in or browse local cycles.\n") : "") +
                     (rateNotice == "" ? "" : rateNotice + "\n") +
                     T("待确认的请求缺少明确的周期标记，可能来自其他账号或仍在写入。额度包含其他设备和 ChatGPT 的共享用量，Token 和费用只统计本机日志。", "Pending requests lack a cycle marker or are still being written. Quota may include other devices and ChatGPT. Token counts and costs use local logs.");
         var note = Txt(message, 12, Sub);
         note.TextWrapping = TextWrapping.Wrap;
         note.LineHeight = 19;
         panel.Children.Add(Pad(note, 2, 12, 2, 12));
-        panel.Children.Add(Col("* a a", new Grid(), ActionButton(T("关闭", "Close"), close), Pad(ActionButton(T("立即刷新", "Refresh now"), reload, "refresh", true), 8)));
+        panel.Children.Add(Col("* a a", new Grid(), ActionButton(T("关闭", "Close"), close), Pad(ActionButton(HistoryOnly ? T("重新扫描", "Rescan logs") : T("立即刷新", "Refresh now"), reload, "refresh", true), 8)));
         panel.Width = 414;
         return Pad(panel, 20, 16, 20, 17);
     }
@@ -268,20 +293,17 @@ public partial class Dashboard
     void BackFromGroup()
     {
         int target = backPage;
-        if (target == 5)
-        {
-            picked = priorWindow;
-            period = priorPeriod;
-            dailyDirty = true;
-        }
-        ResetSearch();
         if (target is 0 or 2 or 5)
         {
+            // Use the same scope restoration and search reset as sidebar navigation.
             Go(target);
             RestoreScroll(groupOriginY);
         }
         else
+        {
+            ResetSearch();
             Render(true);
+        }
     }
     bool ReturnFromOverviewDetail()
     {
@@ -361,6 +383,7 @@ public partial class Dashboard
         focusName = null;
         backPage = -1;
         priorWindow = null;
+        priorPeriod = 0;
         fromOverviewDetail = false;
     }
     void SelectPeriod(int idx)
@@ -430,6 +453,11 @@ public partial class Dashboard
             DailyTools();
             return;
         }
+        if (page < 3 && picked == null && (CheckingIdentity || disconnected))
+        {
+            container.Child = null;
+            return;
+        }
         if (page < 3 && ViewConflict)
         {
             var action = picked != null ? (returnAccounts ? ActionButton(T("账号用量", "Accounts"), ShowAccounts, "back") : ActionButton(T("周期列表", "History"), ReturnHistory, "back")) : ActionButton(T("重新同步", "Retry"), Manual, "refresh");
@@ -457,7 +485,9 @@ public partial class Dashboard
             return;
         }
         var back = returnAccounts ? ActionButton(T("账号用量", "Accounts"), ShowAccounts, "back") : ActionButton(T("周期列表", "History"), ReturnHistory, "back");
-        var actions = Row(back, Pad(ActionButton(T("当前周期", "Current cycle"), () => { returnAccounts = false; SetWindow(null); }), 7));
+        var actions = Row(back);
+        if (!HistoryOnly && Active() != null)
+            actions.Children.Add(Pad(ActionButton(T("当前周期", "Current cycle"), () => { returnAccounts = false; SetWindow(null); }), 7));
         var caption = picked.Title + "   ·   " + SpanLabel;
         container.Child = Pad(Col("a * a", actions, Pad(Tip(Txt(caption, 12.5, Sub), caption), 12, 0, 6),
             Row(ShareTools(), ActionButton(T("导出明细", "Export"), Export, "save", true))), 22, 13, 22, 13);
@@ -517,22 +547,20 @@ public partial class Dashboard
         sessionSearch = null;
         pageField = null;
         double y = force ? 0 : scroller.VerticalOffset;
-        if ((!ready && page != 4) || (page is 0 or 1 or 2 && disconnected && waitingLive))
+        if (page < 3 && picked == null && CheckingIdentity)
         {
-            var title = Active() == null ? (IsSample ? T("正在加载演示数据", "Loading sample data") : !prefs.LocalAccess ? T("等待选择数据来源", "Choose a data source") : T("正在连接 Codex", "Connecting to Codex")) : T($"{Active()!.Title}  ·  剩余 {Active()!.Left:0.#}%", $"{Active()!.Title}  ·  {Active()!.Left:0.#}% left");
+            exportList = new();
+            body.Child = IdentityPanel();
+        }
+        else if ((!ready && page != 4) || (page is 0 or 1 or 2 && disconnected && waitingLive))
+        {
+            var title = HistoryOnly ? T("正在读取本机历史", "Reading local history") : Active() == null ? (IsSample ? T("正在加载演示数据", "Loading sample data") : !prefs.LocalAccess ? T("等待选择数据来源", "Choose a data source") : T("正在连接 Codex", "Connecting to Codex")) : T($"{Active()!.Title}  ·  剩余 {Active()!.Left:0.#}%", $"{Active()!.Title}  ·  {Active()!.Left:0.#}% left");
             body.Child = PanelCard(Stack(Txt(title, 20, Ink, true), Pad(Txt(fetchFailed ? T("暂时无法读取日志，正在重试…", "Unable to read logs. Retrying…") : ready ? T("正在确认当前额度周期…", "Checking the current quota cycle…") : T("正在建立本机用量索引…", "Indexing local usage…"), 13, Sub), 0, 14), Pad(new ProgressBar { IsIndeterminate = true, Height = 4, Foreground = B(Purple), Background = B(Light) }, 0, 18)), 29);
         }
         else if (page is 0 or 1 or 2 && disconnected)
         {
             exportList = new();
-            body.Child = EmptyGuide(false);
-        }
-        else if (page < 3 && picked == null && accountId == 0 && live != null)
-        {
-            exportList = new();
-            body.Child = PanelCard(Stack(Txt(T("账号身份未确认", "Account identity unavailable"), 18, Ink, true),
-                Pad(AccountNote(T($"当前查询返回剩余 {live.Left:0.#}%。此读数未绑定到已保存的账号。重新确认前暂停当前账号明细和导出。", $"The unverified response shows {live.Left:0.#}% left. Its usage is isolated until sign-in is verified.")), 0, 12),
-                Pad(Row(ActionButton(T("重新同步", "Retry"), Manual, "refresh", true), Pad(ActionButton(T("账号用量", "Accounts"), ShowAccounts, "people"), 12)), 0, 15)), 22);
+            body.Child = Pad(EmptyGuide(false), 0, 16);
         }
         else if (page < 3 && ViewConflict && viewing is { } colliding)
         {
@@ -562,11 +590,20 @@ public partial class Dashboard
         FollowSegment(focused);
         restorePageDraft();
     }
-    void Zoom(long a, long b)
+    void Zoom(long a, long b, Limit? dayCycle = null)
     {
         int source = page;
         groupOriginY = scroller.VerticalOffset;
         ResetSearch();
+        if (source == 5)
+        {
+            // Save the original scope after clearing the previous drilldown.
+            priorWindow = picked;
+            priorPeriod = period;
+            if (dayCycle != null)
+                picked = SameView(dayCycle, Active()) ? null : dayCycle;
+            period = 0;
+        }
         backPage = source;
         page = 1;
         zoomStart = a;

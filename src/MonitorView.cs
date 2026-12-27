@@ -3,7 +3,6 @@ using System.Linq;
 using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
 
 namespace UsageDesk;
 public partial class Dashboard
@@ -21,6 +20,11 @@ public partial class Dashboard
     Border? monitorTabs;
     void MonitorToolbar()
     {
+        if (HistoryOnly || CheckingIdentity)
+        {
+            container.Child = null;
+            return;
+        }
         if (monitorTools == null || monitorDark != Dark || monitorEnglish != English || container.Child != monitorTools)
         {
             monitorDark = Dark;
@@ -41,7 +45,8 @@ public partial class Dashboard
     }
     void OpenSpeed()
     {
-        monitorTab = 0;
+        // The overview always shows the last 15 minutes.
+        speedRange = monitorTab = 0;
         Go(7);
     }
     static string Eta(long seconds)
@@ -49,91 +54,163 @@ public partial class Dashboard
         var t = TimeSpan.FromSeconds(Math.Clamp(seconds, 0, 31536000));
         return t.Days > 0 ? T($"{t.Days} 天 {t.Hours} 小时", $"{t.Days}d {t.Hours}h") : t.Hours > 0 ? T($"{t.Hours} 小时 {t.Minutes} 分", $"{t.Hours}h {t.Minutes}m") : T($"{Math.Max(1, (int)Math.Ceiling(t.TotalMinutes))} 分钟", $"{Math.Max(1, (int)Math.Ceiling(t.TotalMinutes))} min");
     }
-    string Outlook(Pace p, Limit q)
+    internal sealed record QuotaForecast(string Title, string Detail, bool Paused, bool Warning, bool Snapshot = false);
+    static string SnapshotStatus(bool offline, bool readFailed) => offline ? T("离线快照", "Offline snapshot") :
+        readFailed ? T("本机读取失败", "Local scan failed") : T("等待新快照", "Awaiting sync");
+
+    QuotaForecast ForecastFor(Limit q, IReadOnlyList<Limit> limits, Pace pace) => refreshPending
+        ? new(T("额度更新中 · 预测暂停", "Refreshing quota · Forecast paused"),
+            T("等待新周期读数", "Awaiting the new window"), true, true, true)
+        : DescribeForecast(q, limits, pace, Now, fallback, fetchFailed);
+
+    // A rate is measured against the accounting cycle only. Any exhausted
+    // window takes precedence, including the last to reset if both are empty.
+    internal static QuotaForecast DescribeForecast(Limit primary, IReadOnlyList<Limit> limits, Pace pace, long now, bool offline, bool readFailed)
     {
-        if (q.Left == 0)
-            return T("额度已用完", "Quota used up");
-        if (p.SecondsLeft == null)
-            return fallback || fetchFailed ? T("等待重新同步", "Awaiting sync") :
-                p.QuotaPerHour == 0 ? T("近期额度持平", "No recent change") : T("等待更多数据", "Collecting data");
-        return p.SecondsLeft >= q.Reset - Now ? T("预计可用到重置", "On track until reset") : T($"预计 {Eta(p.SecondsLeft.Value)} 后用完", $"Est. {Eta(p.SecondsLeft.Value)} left");
+        var tightest = MiniLimits.Tightest(limits, now) ?? primary;
+        var stale = limits.FirstOrDefault(x => x.Reset > now && (x.Stamp < now - 600 || x.Stamp > now));
+        if (offline || readFailed || stale != null || primary.Reset <= now || primary.Stamp < now - 600 || primary.Stamp > now)
+        {
+            return new(SnapshotStatus(offline, readFailed) + T(" · 预测暂停", " · Forecast paused"),
+                T("最后记录  ", "Last reading  ") + DateLabel((stale ?? primary).Stamp), true, true, true);
+        }
+        if (tightest.Left == 0)
+            return new(OtherQuotaLabel(tightest), ResetLabel(tightest), true, true);
+
+        string scope = MonitorRules.WindowLabel(primary) + " · ";
+        if (pace.SecondsLeft is not long seconds || seconds <= 0)
+            return new(scope + (pace.QuotaPerHour == 0 ? T("近期持平", "No recent change") : T("等待更多数据", "Collecting data")),
+                ResetLabel(primary), false, false);
+        if (seconds >= primary.Reset - now)
+            return new(scope + T("预计可用到重置", "On track until reset"), ResetLabel(primary), false, false);
+        return new(scope + T($"预计 {Eta(seconds)} 后用完", $"Est. {Eta(seconds)} left"),
+            T("预计耗尽于 ", "Est. depletion  ") + DateLabel(now + seconds), false, true);
     }
-    FrameworkElement PaceLine()
+    static string ResetLabel(Limit q) => T("重置  ", "Resets  ") + DateLabel(q.Reset);
+    FrameworkElement PaceLine(Pace p, QuotaForecast forecast)
     {
-        var q = Active();
-        var p = CurrentPace();
-        if (q == null)
-            return Empty(T("正在同步当前账号", "Checking account…"));
-        var badge = Row(Icon("pulse", Teal, 16), Pad(Txt(T("近 15 分钟", "Last 15 min"), 12.5, Sub, true), 7));
-        var content = Col("a 1.27* 1* 1.46* a", badge, End(Txt(Num(p.TokensPerMinute) + T(" Token / 分", " tokens/min"), 12.5, Ink, true)), End(Txt(PaceCost(p) + T(" / 时", "/hr"), 12.5, Ink, true)),
-            End(Txt(Outlook(p, q), 12.5, p.SecondsLeft < q.Reset - Now ? Warm : Teal, true)), Pad(Row(Txt(T("额度监测", "Quota"), 12.5, Purple, true), Pad(Icon("next", Purple, 14), 4)), 15));
-        var b = FullRow(content, OpenSpeed, T("查看用量速度、预测和异常记录", "View usage rates, forecasts and alerts") + "\n" + p.Hint, 42);
-        return Box(b, Card, 10, 0, Line);
+        var badge = Row(Icon("pulse", Teal, 17), Pad(Txt(T("近 15 分钟", "Last 15 min"), 12.5, Sub, true), 7));
+        var tokens = FitMetric(Txt(Num(p.TokensPerMinute) + T(" Token / 分", " tokens/min"), 13, Ink, true));
+        var cost = FitMetric(Txt(PaceCost(p) + T(" / 时", "/hr"), 13, Ink, true));
+        tokens.HorizontalAlignment = cost.HorizontalAlignment = HorizontalAlignment.Center;
+        string title = forecast.Paused ? T("额度预测暂停", "Quota forecast paused") : forecast.Title;
+        string detail = !forecast.Paused ? forecast.Detail : forecast.Snapshot
+            ? T("同步最新数据后恢复", "Resumes after a fresh sync")
+            : T("额度重置并同步后恢复", "Resumes after reset and sync");
+        var status = Stack(FitMetric(Txt(title, 13, forecast.Warning ? Warm : Teal, true)),
+            Pad(FitMetric(Txt(detail, 12, Sub)), 0, 2));
+        var open = Row(Txt(T("额度监测", "Quota"), 12.5, Purple, true), Pad(Icon("next", Purple, 14), 4));
+        var content = Col("a 1.5* 1* 1 2.15* a", Pad(badge, 6, 0, 8), tokens, Pad(cost, 5, 0, 5),
+            new Border { Background = B(Line), Height = 28 }, Pad(Mid(status), 16, 0, 6), Pad(open, 4, 0, 5));
+        string hint = T("查看近 15 分钟的消耗与额度预测", "View usage and quota estimates for the last 15 minutes") +
+            "\n" + forecast.Title + " · " + forecast.Detail + (forecast.Paused ? "" : "\n" + p.Hint);
+        return Box(FullRow(content, OpenSpeed, hint, 55), Card, 11, 0, Line);
     }
-    FrameworkElement WindowBalances()
+    FrameworkElement WindowBalances(IReadOnlyList<Limit> limits)
     {
         var balances = Stack();
-        foreach (var q in ActiveLimits().OrderBy(x => x.Minutes))
+        foreach (var q in limits)
         {
             var tone = q.Left <= prefs.LowLimit ? Warm : Teal;
-            string amount = T($"已用 {q.Used:0.#}% · 剩余 {q.Left:0.#}%", $"{q.Used:0.#}% used · {q.Left:0.#}% left");
-            string state = q.Left <= 0 ? T("限用至 ", "Blocked until ") : T("重置 ", "Resets ");
-            balances.Children.Add(Pad(Col("1* 1.5* a", Txt(MonitorRules.WindowLabel(q), 13, Ink, true),
-                Txt(amount, 13, tone, true), End(Txt(state + DateLabel(q.Reset), 12.5, q.Left <= 0 ? Warm : Sub))), 2, 5, 2, 5));
+            string used = T($"已用 {QuotaPercent(q.Used)}", $"{QuotaPercent(q.Used)} used");
+            string left = T($"剩余 {QuotaPercent(q.Left)}", $"{QuotaPercent(q.Left)} left");
+            var scope = Row(Txt(MonitorRules.WindowLabel(q), 14, Ink, true));
+            if (q.Left == 0)
+                scope.Children.Add(Pad(Chip(T("已耗尽", "Exhausted"), Warm, Light), 8));
+            else if (limits.Count > 1 && q == limits[0])
+                scope.Children.Add(Pad(Chip(T("统计周期", "Main cycle")), 8));
+            var row = Col("1.4* .9* 1.2* .9* 1.25*", Pad(FitMetric(scope), 0, 0, 12), FitMetric(Txt(left, 14, tone, true)),
+                Pad(Bar(q.Left / 100, tone, 6), 0, 0, 16), FitMetric(Txt(used, 12, Sub)),
+                End(FitMetric(Txt(ResetLabel(q), 12.5, q.Left == 0 ? Warm : Ink, q.Left == 0))));
+            if (balances.Children.Count > 0)
+                balances.Children.Add(Divider());
+            balances.Children.Add(Tip(Pad(row, 1, 9, 1, 9),
+                OtherQuotaLabel(q) + " · " + ResetLabel(q) + "\n" + T("最后记录  ", "Last reading  ") + DateLabel(q.Stamp)));
         }
-        if (fallback)
+        if (fallback || limits.Any(x => x.Stamp < Now - 600 || x.Stamp > Now))
             balances.Children.Add(AccountNote(T("上次同步的快照，当前状态可能已变化。", "Last synced readings. Status may have changed."), Warm));
-        return PanelCard(balances, 12);
+        var card = PanelCard(balances);
+        card.Padding = Sp(16, 6, 16, 6);
+        return card;
     }
     UIElement MonitoringView()
     {
+        if (HistoryOnly)
+        {
+            var actions = Row(ActionButton(T("连接设置", "Connection settings"), OpenSetup, "settings", true));
+            if (windows.Count > 0)
+                actions.Children.Add(Pad(ActionButton(T("周期历史", "Cycle history"), ReturnHistory, "clock"), 10));
+            var intro = Row(Box(Icon("pulse", Purple, 18), Tint, 8, 8), Pad(Txt(T("仅查看本机历史", "Local history only"), 16, Ink, true), 10));
+            string note = T("额度监测需要连接 Codex。在「连接设置」中确认程序路径，选择「连接并同步」即可查看当前额度和消耗预测。",
+                "Quota tracking requires a Codex connection. In Connection settings, confirm the executable and choose “Connect and sync” to see balances and forecasts.");
+            var guide = Pad(PanelCard(Stack(intro, Pad(AccountNote(note), 0, 12, 0, 16), actions), 22), 0, 16);
+            guide.VerticalAlignment = VerticalAlignment.Top;
+            return guide;
+        }
+        if (CheckingIdentity)
+            return IdentityPanel();
         var q = Active();
-        if (monitorTab == 2)
+        var limits = ActiveLimits();
+        if (monitorTab == 2 && accountId > 0)
             return ResetsPanel();
         if (q == null)
-            return Stack(Empty(T("尚未确认当前账号，请刷新额度后重试。", "Refresh the quota to confirm the current account.")), Pad(SurgePanel(), 0, 13));
+            return Stack(getting ? Empty(T("正在同步当前账号的额度…", "Checking account quota…")) : EmptyGuide(false), Pad(SurgePanel(), 0, 13));
         if (accountOverlap)
-            return Stack(WindowBalances(), Empty(T("当前账号的周期归属冲突，无法可靠估算。", "A cycle matches multiple accounts. Forecast unavailable.")));
+        {
+            var message = accounts.Conflict(q)
+                ? T("多个账号的额度周期重合，暂时无法分账号预测。", "Multiple accounts share this cycle. Per-account forecasts are paused.")
+                : T("暂时无法核对周期归属，预测已暂停。", "Cycle ownership could not be verified. Forecasts are paused.");
+            return Stack(WindowBalances(limits), Pad(Empty(message), 0, 14));
+        }
         if (monitorTab == 1)
             return EfficiencyPanel(q);
         var minutes = paceSpans[speedRange];
         var speed = WindowPace(minutes);
         var measured = speed.Measured;
+        var forecast = ForecastFor(q, limits, speed);
+        string scope = MonitorRules.WindowLabel(q);
         var control = Switcher(new[] { T("15 分钟", "15 min"), T("1 小时", "1 hr"), T("3 小时", "3 hr") }, speedRange, i => { speedRange = i; Render(); }, true);
         var accountTag = Tip(Chip(ActiveAccountLabel()), ActiveAccountLabel());
         accountTag.MaxWidth = 136;
-        var heading = Col("* a", Row(Txt(T("实时消耗", "Usage rate"), 16, Ink, true), Pad(accountTag, 9), Pad(Txt(MonitorRules.WindowLabel(q), 12.5, Sub), 8)), control);
+        var heading = Col("* a", FitMetric(Row(Txt(T("消耗速度", "Usage rate"), 16, Ink, true), Pad(accountTag, 9), Pad(Txt(scope, 12.5, Sub), 8))), control);
         var paceStats = Col("* 14 * 14 *", SpeedBox(T("Token / 分钟", "Tokens/min"), Num(speed.TokensPerMinute), T($"{N(measured.Calls)} 次请求", $"{N(measured.Calls)} requests"), Purple), new Grid(),
             SpeedBox(T("API 等值 / 小时", "Est. USD/hr"), PaceCost(speed), T("本时段 ", "In range  ") + Cash(measured), Teal), new Grid(),
-            SpeedBox(T("额度消耗 / 小时", "Quota used / hr"), speed.QuotaPerHour is { } rate ? T($"{rate:0.##} 个百分点", $"{rate:0.##} pts") : "—", T($"已用 {q.Used:0.#}% · 剩余 {q.Left:0.#}%", $"{q.Used:0.#}% used · {q.Left:0.#}% left"), Warm));
-        bool warning = speed.SecondsLeft < q.Reset - Now;
-        var estimate = Stack(Txt(Outlook(speed, q), 17, warning ? Warm : Ink, true),
-            Pad(Txt(speed.SecondsLeft is long left && left > 0 && left < q.Reset - Now ? T("预计耗尽于 ", "Est. depletion  ") + DateLabel(Now + left) : T("预计重置  ", "Resets  ") + DateLabel(q.Reset), 12, Sub), 0, 5));
-        var value = speed.TokensLeft == null ? null : EstimateValue(q, currentSum);
-        var available = Stack(End(Txt(speed.TokensLeft is { } n ? T($"约 {Num(n)} Token", $"≈ {Num(n)} tokens") : T("剩余用量待估算", "No estimate yet"), 15, Purple, true)),
-            Pad(End(Txt(value != null ? T("约合 ", "≈ ") + USD(value.Value) + T(" API 费用", " in API usage") : T("API 等值暂无法估算", "API estimate unavailable"), 12, Sub)), 0, 5));
-        var outlook = Col("* a", estimate, available);
-        var main = PanelCard(Stack(heading, Pad(paceStats, 0, 12), Pad(outlook, 3, 15, 3, 11),
-            Pad(AccountNote(speed.Hint + T("。耗尽预测依据所选时段内至少 5 分钟、1 个百分点的变化。", ". Time estimates need at least 5 minutes of readings and a 1-point change.")), 3)), 16);
+            SpeedBox(T($"{scope}消耗 / 小时", $"{scope} quota used/hr"), speed.QuotaPerHour is { } rate ? T($"{rate:0.##} 个百分点", $"{rate:0.##} pts") : "—",
+                T($"已用 {QuotaPercent(q.Used)} · 剩余 {QuotaPercent(q.Left)}", $"{QuotaPercent(q.Used)} used · {QuotaPercent(q.Left)} left"), Warm));
+        var estimate = Stack(FitMetric(Txt(forecast.Title, 17, forecast.Warning ? Warm : Ink, true)),
+            Pad(FitMetric(Txt(forecast.Detail, 12.5, Sub)), 0, 4));
+        FrameworkElement available;
+        if (forecast.Snapshot)
+            available = refreshPending || getting ? Chip(T("同步中…", "Syncing…")) :
+                ActionButton(T("重新同步", "Sync again"), Manual, "refresh");
+        else if (forecast.Paused)
+            available = Chip(T("预测暂停", "Forecast paused"), Warm, Light);
+        else
+        {
+            var value = speed.TokensLeft == null ? null : EstimateValue(q, currentSum);
+            string tokens = speed.TokensLeft is { } n ? (limits.Count > 1 ? scope + " · " : "") +
+                T($"约 {Num(n)} Token", $"≈ {Num(n)} tokens") : T("剩余用量待估算", "No estimate yet");
+            string cost = value != null ? T("约合 ", "≈ ") + USD(value.Value) + T(" API 等值", " in API usage") : T("API 等值暂无法估算", "API estimate unavailable");
+            available = FitMetric(Stack(End(Txt(tokens, 15, Purple, true)), Pad(End(Txt(cost, 12, Sub)), 0, 5)));
+        }
+        var outlook = Col("1.6* 1*", estimate, End(available));
+        string hint = forecast.Snapshot ? T("同步最新额度与本机用量后恢复预测。", "Forecasts resume after quota and local activity sync.") :
+            forecast.Paused ? T("上方速度反映所选时段的历史消耗。额度重置并同步后恢复预测。", "Rates reflect past activity in the selected interval. Forecasts resume after reset and sync.") :
+            speed.Hint + T("。耗尽预测需要至少 5 分钟的记录和 1 个百分点的变化。", ". Time estimates need 5 minutes of readings and a 1-point change.");
+        var main = PanelCard(Stack(heading, Pad(paceStats, 0, 12), Pad(outlook, 3, 15, 3, 11), Pad(AccountNote(hint), 3)), 16);
         var lower = Stack();
-        lower.Children.Add(Col("* a", Row(Txt(T("额度变化", "Quota history"), 15, Ink, true), Pad(Chip(T("本轮剩余", "Left this cycle"), Teal, Aqua), 9)), Txt(T("最后记录  ", "Last seen  ") + DateLabel(q.Stamp), 12, Sub)));
+        lower.Children.Add(Col("* a", FitMetric(Row(Txt(T("额度变化", "Quota history"), 15, Ink, true), Pad(Chip(T($"{scope}剩余", $"{scope} left"), Teal, Aqua), 9))), Txt(T("最后记录  ", "Last reading  ") + DateLabel(q.Stamp), 12, Sub)));
         lower.Children.Add(Pad(BuildTrace(QuotaTrail(q)), 0, 9));
         if (archive.Failed)
             lower.Children.Add(AccountNote(T("本地快照文件暂时无法读写，仅显示当前可用记录。", "Local snapshots unavailable. Showing accessible records only."), Warm));
-        return Stack(WindowBalances(), Pad(main, 0, 16), Pad(PanelCard(lower, 16), 0, 16), Pad(SurgePanel(), 0, 16));
+        return Stack(WindowBalances(limits), Pad(main, 0, 16), Pad(PanelCard(lower, 16), 0, 16), Pad(SurgePanel(), 0, 16));
     }
     Border SpeedBox(string caption, string number, string label, string tone)
     {
-        var amount = new Viewbox
-        {
-            Child = Txt(number, 21, Ink, true),
-            HorizontalAlignment = HorizontalAlignment.Left,
-            Stretch = Stretch.Uniform,
-            StretchDirection = StretchDirection.DownOnly,
-            Height = Math.Ceiling(30 * FontScale)
-        };
-        return Box(Stack(Col("a *", Dot(tone, 6), Pad(Tip(Txt(caption, 12, Sub), caption), 6)),
-            Pad(Tip(amount, number), 0, 5), Pad(Tip(Txt(label, 12, Sub), label), 0, 4)), PanelTint, 9, 13);
+        var amount = FitMetric(Txt(number, 21, Ink, true));
+        amount.Height = Math.Ceiling(30 * FontScale);
+        return Box(Stack(Col("a *", Dot(tone, 6), Pad(Tip(FitMetric(Txt(caption, 12, Sub)), caption), 6)),
+            Pad(Tip(amount, number), 0, 5), Pad(Tip(FitMetric(Txt(label, 12, Sub)), label), 0, 4)), PanelTint, 9, 13);
     }
     UIElement EfficiencyPanel(Limit q)
     {

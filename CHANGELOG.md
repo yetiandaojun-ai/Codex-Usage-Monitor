@@ -1,5 +1,29 @@
 # Changelog / 更新日志
 
+## 3.3.1 · 本地候选版 / Local release candidate
+
+**尚未上传或发布。** 先从托盘退出旧版并备份。3.3.0 与 3.3.1 在同一 `CODEX_HOME` 下共用档案，无需重新导入。从 3.2.1 直接升级时，首次启用目录前请核对[旧档案的来源](docs/installation.md)，再决定是否勾选导入。
+
+1. **历史周期与导出**　从「每日用量」进入某天的会话，返回或转到「费用分析」时恢复原先选择的周期和时间范围，避免导出悄悄切回当前周期。
+2. **多账号余量**　同步失败时，多账号悬浮窗仍考虑上次确认且未过期的短窗口限制。每个账号只计一次，缺少对应窗口样本时不计入估算。
+3. **账号身份**　分别提示登录待确认、身份信息暂不可用和实际的周期归属冲突。身份待核实时，旧账号读数仅作快照。
+4. **仅查看本机历史**　状态栏优先提示读取失败或记录异常。刷新操作明确为重新扫描本机记录。需要查询额度时可打开连接设置。
+5. **双窗口显示**　概览、提醒、账号详情和悬浮窗区分短窗口与周窗口。按窗口查看剩余比例、预测和重置时间，便于判断哪项限制仍在生效。
+6. **到期刷新**　同步模式下，任一额度窗口到期都会更新显示并请求新读数，无需等到下次定时同步。手动刷新期间重复按 F5 不会重复启动同一操作。
+7. **图表快捷键**　「额度变化」图有选点时，第一次按 Esc 取消选择并留在本页，再按 Esc 返回。
+8. **首次设置**　欢迎页分区显示演示、本机数据与 Codex CLI。切换语言会保留同一目录下的导入选择，启用本机数据前可核对导入状态。
+
+**This candidate has not been uploaded or published.** Exit the old version from the tray and back up your data. Version 3.3.1 reuses the 3.3.0 profile for the same `CODEX_HOME`. When upgrading directly from 3.2.1, [review the import choice](docs/installation.md) before enabling the folder for the first time.
+
+1. Restore the selected cycle and time filter when leaving a session opened from Daily usage. Moving to Costs keeps exports scoped to that selection.
+2. Keep valid short-window limits in the floating account view after a failed sync. Count each account once and omit estimates that lack samples for the relevant window.
+3. Distinguish pending sign-in, unavailable identity information and conflicting cycle ownership. Treat previous readings as snapshots while identity is uncertain.
+4. Prioritize read errors in history mode. Refresh rescans local activity. Open Connection settings to enable quota checks.
+5. Label short and weekly limits in the overview, alerts, account details and floating window. Check the window for each balance, forecast and reset.
+6. In sync mode, redraw and request fresh readings when either window expires. Repeated F5 presses during a manual refresh share the same operation.
+7. On the quota chart, press Esc to clear the selected point and press it again to go back.
+8. Group demo, local data and CLI options on the welcome screen. Switching languages preserves the import choice for the same folder. Review it before enabling local data.
+
 ## 3.3.0 · 本地候选版 / Local release candidate
 
 **升级前**　请从托盘退出旧版并备份助手数据。各 `CODEX_HOME` 目录分别授权，首次启用时只导入已确认全部属于该目录的旧档案。原件保留。仅查看历史无需运行 Codex。要同步额度，需确认程序完整路径。详见[升级和恢复](docs/installation.md)。

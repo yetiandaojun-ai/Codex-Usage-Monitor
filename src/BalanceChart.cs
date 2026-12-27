@@ -13,6 +13,7 @@ sealed class BalanceChart : FrameworkElement
     readonly List<Limit> points;
     readonly bool dark;
     int hover = -1;
+    internal bool HasSelection => hover >= 0;
     bool keyboard;
     string reading = "";
     readonly Typeface font = new(UiStyle.Font, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);

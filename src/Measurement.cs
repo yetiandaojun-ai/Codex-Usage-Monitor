@@ -266,6 +266,12 @@ public partial class Dashboard
     void OpenMeasurement(bool restart = false, string label = "")
     {
         var q = Active();
+        if (HistoryOnly || CheckingIdentity)
+        {
+            Notify(HistoryOnly ? T("连接 Codex 后即可计量", "Connect to Codex to use timers") :
+                T("账号核实后即可计量", "Waiting for account verification"));
+            return;
+        }
         if (accountOverlap)
         {
             Notify(T("本轮记录对应多个账号，暂时无法分账号计量", "This cycle overlaps multiple accounts. Tracking is unavailable."));

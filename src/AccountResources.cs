@@ -7,10 +7,47 @@ using System.Windows.Controls;
 
 namespace UsageDesk;
 
-// Shared by the account list and the floating window. A cycle may contribute
-// to the estimate only once. Never fall back to a previous, overlapping cycle.
+// Period identifies the usage rows and export. Effective is the current cap
+// on spending, which may be a different window with its own reset and sample.
 internal sealed record ResourceSlot(AccountProfile Person, AccountPeriod Period,
-    bool IsCurrent, bool IsExpired, bool Conflict, long? TokensLeft, decimal? ValueLeft);
+    bool IsCurrent, bool IsExpired, bool Conflict, long? TokensLeft, decimal? ValueLeft)
+{
+    public Limit Effective { get; init; } = Period.Window;
+    public Limit? Other
+    {
+        get; init;
+    }
+    public bool SignedIn { get; init; } = IsCurrent;
+    public bool Blocked => !IsExpired && Effective.Left == 0;
+    public Limit NextReset => Other != null && Other.Reset < Effective.Reset ? Other : Effective;
+}
+
+internal sealed class ResourceSummary
+{
+    public List<ResourceSlot> Eligible
+    {
+        get;
+    }
+    public List<ResourceSlot> WithTokens
+    {
+        get;
+    }
+    public List<ResourceSlot> WithValue
+    {
+        get;
+    }
+    public decimal Tokens => WithTokens.Sum(s => (decimal)s.TokensLeft!.Value);
+    public decimal Value => WithValue.Sum(s => s.ValueLeft!.Value);
+    public int Missing => Eligible.Count - WithTokens.Count;
+    public int Saved => WithTokens.Count(s => !s.IsCurrent);
+
+    public ResourceSummary(List<ResourceSlot> slots)
+    {
+        Eligible = slots.Where(s => !s.IsExpired && !s.Conflict).ToList();
+        WithTokens = Eligible.Where(s => s.TokensLeft.HasValue).ToList();
+        WithValue = Eligible.Where(s => s.ValueLeft.HasValue).ToList();
+    }
+}
 
 public partial class Dashboard
 {
@@ -22,11 +59,14 @@ public partial class Dashboard
     List<ResourceSlot> BuildResourceSlots(IEnumerable<AccountPeriod> source)
     {
         long now = Now;
+        // A failed poll leaves the last verified readings in memory. They
+        // remain constraints even though they must now be labelled as saved.
+        var active = HistoryOnly || CheckingIdentity || accountId <= 0 ? new List<Limit>() : ActiveLimits();
         AccountPeriod Choose(IEnumerable<AccountPeriod> periods)
         {
-            var active = periods.FirstOrDefault(IsActiveAccount);
-            if (active != null)
-                return active;
+            var current = periods.FirstOrDefault(IsActiveAccount);
+            if (current != null)
+                return current;
             var latest = periods.MaxBy(p => p.Window.Stamp)!;
             // A secondary reading can outlive a weekly reset. Once a weekly
             // cycle exists again, losing focus must not select the short one.
@@ -36,25 +76,51 @@ public partial class Dashboard
                 .ThenByDescending(p => p.Window.Minutes)
                 .ThenByDescending(p => p.Window.Stamp).FirstOrDefault() ?? latest;
         }
-        var choices = source.Where(p => p.Owner != null).GroupBy(p => p.Owner!.Id)
-            .Select(g => Choose(g)).ToList();
+        var owned = source.Where(p => p.Owner != null).ToLookup(p => p.Owner!.Id);
+        var choices = owned.Select(Choose).ToList();
         var rows = new List<ResourceSlot>(choices.Count);
         foreach (var p in choices)
         {
-            var q = p.Window;
-            bool current = IsActiveAccount(p), expired = q.Reset <= now;
-            bool collision = p.Conflict || choices.Any(other => other.Owner!.Id != p.Owner!.Id && AccountLedger.Same(other.Window, q));
+            bool signedIn = active.Count > 0 && IsActiveAccount(p);
+            var q = signedIn ? active[0] : p.Window;
+            var periods = owned[p.Owner!.Id];
+            // For saved accounts use only their own attributed, concurrent
+            // readings. Never borrow a second cap based on the plan alone.
+            var limits = signedIn ? active : MonitorRules.Windows(q, periods
+                .Where(x => !x.Conflict && x.Window.Plan == q.Plan && x.Window.Minutes != q.Minutes)
+                .Select(x => x.Window).OrderByDescending(x => x.Stamp).DistinctBy(x => x.Minutes), now);
+            var effective = MiniLimits.Tightest(limits, now) ?? q;
+            var other = effective.Same(q) ? MiniLimits.Tightest(limits.Skip(1), now) : q;
+            bool expired = effective.Reset <= now;
+            bool collision = p.Conflict || signedIn && accountOverlap ||
+                choices.Any(x => x.Owner!.Id != p.Owner.Id && AccountLedger.Same(x.Window, q));
             long? tokens = null;
             decimal? value = null;
             if (!expired && !collision)
             {
-                var sample = current ? currentSum : Totals.Sum(book.Collect(q, now), tariff, now, 0);
-                tokens = q.Left <= 0 ? 0 : EstimateTokens(q, sample);
-                value = q.Left <= 0 ? 0 : EstimateValue(q, sample);
+                if (effective.Left == 0)
+                {
+                    tokens = 0;
+                    value = 0;
+                }
+                else if (effective.Same(q) || periods.Any(x => !x.Conflict && AccountLedger.Same(x.Window, effective)))
+                {
+                    // A nonzero short cap cannot use the weekly conversion
+                    // rate. Require records actually linked to this window.
+                    var sample = signedIn && effective.Same(currentForRows) ? currentSum :
+                        Totals.Sum(book.Collect(effective, now, false), tariff, now, 0);
+                    tokens = EstimateTokens(effective, sample);
+                    value = EstimateValue(effective, sample);
+                }
             }
-            rows.Add(new(p.Owner!, p, current && !fallback, expired, collision, tokens, value));
+            rows.Add(new(p.Owner, p, signedIn && !fallback, expired, collision, tokens, value)
+            {
+                Effective = effective,
+                Other = other,
+                SignedIn = signedIn
+            });
         }
-        return rows.OrderBy(p => p.IsExpired).ThenBy(p => p.IsExpired ? -p.Period.Window.Reset : p.Period.Window.Reset)
+        return rows.OrderBy(p => p.IsExpired).ThenBy(p => p.IsExpired ? -p.Period.Window.Reset : p.NextReset.Reset)
             .ThenBy(p => p.Person.Id).ToList();
     }
 
@@ -70,33 +136,41 @@ public partial class Dashboard
         return T($"{t.Minutes} 分钟", $"{t.Minutes}m");
     }
     static string AccountAgeLabel(long seconds) => seconds < 60 ? T("刚刚", "Just now") : ResourceAge(seconds) + T("前", " ago");
-    string AccountTimestamp(ResourceSlot slot)
+    static string ResourceHelp => T("每个账号只计一次，按剩余比例最低的有效窗口估算。任一窗口耗尽时，可用量计为 0。\n" +
+        "不同周期的样本不混用。需同一窗口至少 8 笔请求及对应读数，跨度至少 2 分钟，额度变化至少 3 个百分点。\n" +
+        "已到期、归属冲突或样本不足的账号不计入估算。快照可能遗漏其他设备或尚未同步的用量。",
+        "Each account contributes once, using the active window with the lowest remaining percentage. Any exhausted window means zero available.\n" +
+        "Estimates require at least 8 requests with readings from that window, spanning 2 minutes and a 3-point change.\n" +
+        "Expired, conflicting or insufficient data is excluded. Saved readings may miss newer activity on other devices.");
+    static string ResourceCoverage(ResourceSummary totals, int count) =>
+        T($"计入 {totals.WithTokens.Count}/{count} 个账号，含 {totals.Saved} 个快照，{totals.Missing} 个样本不足。\n",
+          $"{totals.WithTokens.Count}/{count} accounts included, {totals.Saved} saved. Insufficient data for {totals.Missing}.\n") + ResourceHelp;
+    string AccountTimestamp(ResourceSlot slot, Limit? window = null)
     {
-        var p = slot.Period;
-        var q = p.Window;
-        var observed = accounts.Matches(q).Where(l => l.Owner == slot.Person.Id && l.Automatic)
-            .OrderByDescending(l => l.Snapshot.Stamp).FirstOrDefault()?.Snapshot.Stamp;
+        var q = window ?? slot.Effective;
         // A newer usage event can carry a fresher percentage than the
         // last API poll. Label the actual source of the displayed balance.
         long stamp = q.Stamp;
-        var source = observed == stamp ? T("末次同步", "Synced") : T("本机记录", "Local");
+        bool synced = slot.SignedIn && liveWindows.Any(l => l.Stamp == stamp && AccountLedger.Same(l, q)) ||
+            accounts.Matches(q).Any(l => l.Owner == slot.Person.Id && l.Automatic && l.Snapshot.Stamp == stamp);
+        var source = synced ? T("末次同步", "Synced") : T("本机记录", "Local");
         return source + " " + (slot.IsCurrent ? Clock(stamp) : DateLabel(stamp)) + " · " + AccountAgeLabel(Now - stamp);
     }
+    string AccountWindowHint(ResourceSlot slot, Limit q) =>
+        MonitorRules.WindowLabel(q) + T($" · 剩余 {QuotaPercent(q.Left)} · 已用 {QuotaPercent(q.Used)}\n预定重置 ",
+            $" · {QuotaPercent(q.Left)} left · {QuotaPercent(q.Used)} used\nScheduled reset ") + When(q.Reset) + "\n" + AccountTimestamp(slot, q);
 
     FrameworkElement ResourcesBanner(List<ResourceSlot> slots)
     {
-        var liveSlots = slots.Where(s => !s.IsExpired && !s.Conflict).ToList();
-        var next = liveSlots.FirstOrDefault();
-        var byTokens = liveSlots.Where(s => s.TokensLeft.HasValue).ToList();
-        var byValue = liveSlots.Where(s => s.ValueLeft.HasValue).ToList();
-        var tokenTotal = byTokens.Sum(s => (decimal)s.TokensLeft!.Value);
-        var valueTotal = byValue.Sum(s => s.ValueLeft!.Value);
-        var snapshots = liveSlots.Count(s => !s.IsCurrent);
-        string Coverage(int n) => n == 0 ? (liveSlots.Count == 0 ? T("暂无可用周期", "No eligible cycles") : T("待积累样本", "More data needed")) :
-            T($"{n} 个账号计入" + (slots.Count > n ? $" · {slots.Count - n} 个未计入" : ""), $"{n} of {slots.Count} included");
-        string inclusion = T($"共 {slots.Count} 个账号，{liveSlots.Count} 个未到期且归属明确，其中 {snapshots} 个为快照。\n" +
-            "每个账号只取最近一轮。已到期、周期重合或样本不足时，不计入对应余量。\n其他设备和未同步的用量可能使实际可用额度更少。",
-            $"{liveSlots.Count} of {slots.Count} accounts have a valid cycle, including {snapshots} saved snapshots.\nOnly the latest cycle per account is used. Expired, overlapping or incomplete cycles are excluded.\nUsage from other devices or unsynced requests may reduce the actual balance.");
+        var totals = new ResourceSummary(slots);
+        var next = totals.Eligible.FirstOrDefault();
+        var byTokens = totals.WithTokens;
+        var byValue = totals.WithValue;
+        string Coverage(int n) => n == 0 ? (totals.Eligible.Count == 0 ? T("暂无可用周期", "No eligible cycles") : T("样本不足", "More data needed")) :
+            T($"计入 {n}/{slots.Count} 个账号", $"{n}/{slots.Count} included");
+        var tokenNote = Coverage(byTokens.Count);
+        if (byTokens.Count > 0 && totals.Missing > 0)
+            tokenNote += T($" · {totals.Missing} 个样本不足", $" · {totals.Missing} need data");
         const string light = "#D6E5FB", mint = "#7AEDD9";
         FrameworkElement Value(string symbol, string title, string value, string foot, string tip, string color)
         {
@@ -110,17 +184,17 @@ public partial class Dashboard
             };
             return Tip(Mid(Stack(FitMetric(label), Pad(text, 0, 4), Pad(FitMetric(Txt(foot, 12, light)), 0, 3))), tip);
         }
-        var tokens = Value("token", T("预计剩余 Token", "Est. tokens left"), byTokens.Count == 0 ? "—" : Num((double)tokenTotal),
-            Coverage(byTokens.Count), inclusion, mint);
+        var tokens = Value("token", T("预计可用 Token", "Est. available tokens"), byTokens.Count == 0 ? "—" : Num((double)totals.Tokens),
+            tokenNote, ResourceCoverage(totals, slots.Count), mint);
         var valueNote = byValue.Count > 0 && byTokens.SequenceEqual(byValue) ?
-            Cny(valueTotal) + (byValue.Any(p => !p.IsCurrent) ? T($" · 含 {byValue.Count(p => !p.IsCurrent)} 个快照", $" · {byValue.Count(p => !p.IsCurrent)} saved") : T(" · 仅当前账号", " · Current only")) :
+            Cny(totals.Value) + (totals.Saved > 0 ? T($" · 含 {totals.Saved} 个快照", $" · {totals.Saved} saved") : T(" · 仅当前账号", " · Current only")) :
             Coverage(byValue.Count);
-        var dollars = Value("wallet", T("预计剩余 API 等值", "Est. USD left"), byValue.Count == 0 ? "—" : USD(valueTotal),
-            valueNote, inclusion + T("\n仅为本机价格折算，不能兑换为余额。", "\nEstimated at local rates. No cash value."), "#A4CDFF");
+        var dollars = Value("wallet", T("预计可用 API 等值", "Est. available USD"), byValue.Count == 0 ? "—" : USD(totals.Value),
+            valueNote, ResourceHelp + T("\n缺少定价的样本不折算等值。仅为本机价格折算，不能兑换为余额。", "\nUnpriced samples are excluded. Estimated at local rates. No cash value."), "#A4CDFF");
         string nextHint = next == null ? T("暂无可参考的重置周期", "No reset scheduled") :
-            next.Person.Name + " · " + PlanLabel(next.Period.Window.Plan) + T($"\n预计 {When(next.Period.Window.Reset)} 重置\n", $"\nExpected reset {When(next.Period.Window.Reset)}\n") + AccountTimestamp(next);
-        var when = Value("time", T("距下一次重置", "Next reset in"), next == null ? "—" : ResourceAge(next.Period.Window.Reset - Now, true),
-            next == null ? T("等待有效快照", "Awaiting snapshot") : DateLabel(next.Period.Window.Reset) + " · " + next.Person.Name, nextHint, mint);
+            next.Person.Name + " · " + PlanLabel(next.Period.Window.Plan) + "\n" + AccountWindowHint(next, next.NextReset);
+        var when = Value("time", T("距下一次重置", "Next reset in"), next == null ? "—" : ResourceAge(next.NextReset.Reset - Now, true),
+            next == null ? T("等待有效快照", "Awaiting snapshot") : DateLabel(next.NextReset.Reset) + " · " + next.Person.Name + " · " + MiniLimits.Scope(next.NextReset), nextHint, mint);
         FrameworkElement Rule() => Mid(new Border { Background = B("#6394B8E5"), Height = 61 });
         var banner = new Grid { MinHeight = 108, Height = Math.Max(108, Math.Ceiling(92 * FontScale)) };
         banner.Children.Add(new BannerSurface(Dark));
@@ -130,7 +204,8 @@ public partial class Dashboard
 
     FrameworkElement AccountListControls(int total, int unknown)
     {
-        var sort = Switcher(new[] { T("当前账号优先", "Current first"), T("按重置时间", "Reset time") }, resourceSort, i =>
+        var sort = Switcher(new[] { HistoryOnly ? T("最近记录优先", "Latest first") : T("当前账号优先", "Current first"),
+            T("按重置时间", "Reset time") }, resourceSort, i =>
         {
             if (resourceSort == i)
                 return;
@@ -239,6 +314,34 @@ public partial class Dashboard
                 new AccountPeriod(fresh,y,true),new AccountPeriod(fresh with{Reset=reset+10},z,true)
             });
             StateTests.Check(conflict.All(c => c.Conflict && c.ValueLeft == null && c.TokensLeft == null), "ambiguous estimate excluded");
+            var cap = new Limit(now + 1800, 300, 100, present.Plan, now);
+            var saved = BuildResourceSlots(new[] { new AccountPeriod(fresh, y, true), new AccountPeriod(cap, y, true) }).Single();
+            StateTests.Check(saved.Period.Window == fresh && saved.Other == fresh && saved.Effective == cap &&
+                saved.TokensLeft == 0 && saved.ValueLeft == 0 && !saved.SignedIn, "saved caps constrain availability without changing attribution");
+            var oldState = (liveWindows, offline, loginUnverified, accountId);
+            try
+            {
+                var primary = new AccountPeriod(present, accounts.Find(accountId)!, true);
+                ResourceSlot ReadSlot() => BuildResourceSlots(new[] { primary }).Single();
+                liveWindows = new() { present, cap };
+                offline = false;
+                var connected = ReadSlot();
+                offline = true;
+                var cached = ReadSlot();
+                StateTests.Check(connected.IsCurrent && !cached.IsCurrent && cached.SignedIn && cached.Effective == cap &&
+                    cached.Other == present && cached.Period == primary && connected.TokensLeft == 0 && cached.TokensLeft == 0 &&
+                    cached.ValueLeft == 0, "offline keeps the verified short cap and weekly accounting");
+                liveWindows = new() { present, cap with { Used = 99 } };
+                var insufficient = ReadSlot();
+                StateTests.Check(insufficient.Effective.Minutes == 300 && insufficient.TokensLeft == null && insufficient.ValueLeft == null,
+                    "positive short quota cannot use the weekly sample");
+                loginUnverified = true;
+                StateTests.Check(!ReadSlot().SignedIn && ReadSlot().Other == null, "pending login must not bind additional caps");
+                loginUnverified = false;
+                accountId = 0;
+                StateTests.Check(!ReadSlot().SignedIn && ReadSlot().Other == null, "anonymous limits stay separate");
+            }
+            finally { (liveWindows, offline, loginUnverified, accountId) = oldState; }
             var pending = windows.FirstOrDefault(p => p.Plan == present.Plan && p.Reset > now && !SameView(p, present) && !accounts.Matches(p).Any());
             var alt = accounts.Observe("preview-resource-alt", pending ?? fresh);
             accounts.Rename(alt, T("预览备用账号", "Backup account"));
@@ -250,8 +353,8 @@ public partial class Dashboard
             await shot("-resources-test");
             var slots = ResourceSlots();
             StateTests.Check(slots.Count(s => s.Person.Id == alt) == 1 && slots.Select(s => s.Person.Id).Distinct().Count() == slots.Count, "resource uniqueness");
-            StateTests.Check(slots.Where(s => !s.IsExpired).Select(s => s.Period.Window.Reset).SequenceEqual(
-                slots.Where(s => !s.IsExpired).Select(s => s.Period.Window.Reset).OrderBy(s => s)), "nearest reset order");
+            StateTests.Check(slots.Where(s => !s.IsExpired).Select(s => s.NextReset.Reset).SequenceEqual(
+                slots.Where(s => !s.IsExpired).Select(s => s.NextReset.Reset).OrderBy(s => s)), "nearest reset order");
             resourceSort = 1;
             Render(false);
             var remaining = accounts.Periods(windows, Now).Where(x => x.Owner == null).ToList();

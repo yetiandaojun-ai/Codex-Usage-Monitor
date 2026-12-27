@@ -46,7 +46,7 @@ public partial class Dashboard
         catch (InvalidDataException) { return false; }
     }
 
-    bool HistoryOnly => !IsSample && (prefs.HistoryOnly || !prefs.LocalAccess);
+    bool HistoryOnly => source is ExampleUsageSource sample ? sample.LocalOnly : prefs.HistoryOnly || !prefs.LocalAccess;
 
     void ConfigureSetup()
     {
@@ -89,6 +89,12 @@ public partial class Dashboard
         Cancel, Local, Demo
     }
 
+    // Only carry a checked box across a redraw of the same welcome dialog and profile.
+    internal readonly record struct SetupSelection(string Executable, string? ImportProfile = null)
+    {
+        internal bool Imports(string? target) => !string.IsNullOrEmpty(target) && ImportProfile == target;
+    }
+
     bool RunSetup(bool welcome)
     {
         string Caption() => welcome ? T("欢迎使用 Codex 用量助手", "Welcome to Codex Usage Monitor") : T("连接设置", "Connection settings");
@@ -106,14 +112,14 @@ public partial class Dashboard
             chosen = choice;
             dialog.DialogResult = choice != SetupChoice.Cancel;
         }
-        void Refresh(string path)
+        void Refresh(SetupSelection selection)
         {
             dialog.Title = Caption();
-            scroll.Content = BuildSetup(welcome, Finish, Refresh, path);
+            scroll.Content = BuildSetup(welcome, Finish, selection, Refresh);
             scroll.ScrollToTop();
         }
         dialog.Content = scroll;
-        Refresh(prefs.CodexExecutable ?? "");
+        Refresh(new(prefs.CodexExecutable ?? ""));
         dialog.ShowDialog();
         if (originalEnglish != English && chosen == SetupChoice.Local)
             SetLanguage(English ? "en-US" : "zh-CN", true);
@@ -123,15 +129,18 @@ public partial class Dashboard
     }
 
     // A preview only renders example values. It never probes the host's CLI or profile.
-    FrameworkElement SetupContent(Action close) => BuildSetup(true, _ => close());
+    FrameworkElement SetupContent(Action close) => BuildSetup(true, _ => close(), new(""));
 
-    FrameworkElement BuildSetup(bool welcome, Action<SetupChoice> finish, Action<string>? refresh = null, string? priorPath = null)
+    FrameworkElement BuildSetup(bool welcome, Action<SetupChoice> finish, SetupSelection selection,
+        Action<SetupSelection>? refresh = null, bool sampleLegacy = false)
     {
-        var selected = IsSample ? "" : priorPath ?? prefs.CodexExecutable ?? "";
+        var selected = IsSample ? "" : selection.Executable;
         string? candidate = null;
-        var head = Row(Mark(), Pad(Stack(
+        string? importProfile = null;
+        CheckBox? import = null;
+        var head = Col("a *", Mid(Mark()), Pad(Stack(
             Txt(welcome ? T("欢迎使用 Codex 用量助手", "Welcome to Codex Usage Monitor") : T("连接设置", "Connection settings"), 18, Ink, true),
-            Pad(Txt(T("独立开源工具  ·  非 OpenAI 官方应用", "Independent open-source app · Unaffiliated with OpenAI"), 12, Sub), 0, 3)), 11));
+            Pad(AccountNote(T("独立开源工具  ·  非 OpenAI 官方应用", "Independent open-source app · Unaffiliated with OpenAI")), 0, 2)), 11));
         var content = Stack(head);
         if (welcome)
         {
@@ -140,14 +149,14 @@ public partial class Dashboard
                 if (refresh == null || English == (index == 1))
                     return;
                 SetLanguage(index == 1 ? "en-US" : "zh-CN", false);
-                refresh(selected);
+                refresh(new(selected, import is { IsChecked: true, IsEnabled: true } ? importProfile : null));
             }, true);
             AutomationProperties.SetName(language, "Language / 语言");
-            content.Children.Add(Pad(Col("* a", Txt("Language / 语言", 13, Sub, true), language), 0, 17));
+            content.Children.Add(Pad(Col("* a", Txt("Language / 语言", 13, Sub, true), language), 0, 13));
         }
-        content.Children.Add(Pad(AccountNote(welcome
-            ? T("可先用模拟数据体验，或连接已登录的 Codex，查看本机用量和账号额度。", "Try the demo, or connect to your signed-in Codex client to see local usage and account limits.")
-            : T("保存后立即重新同步。如暂时无法获取额度，请先在 Codex 中完成登录。", "Saving starts a new sync. If quota data is unavailable, sign in to Codex first.")), 0, 14, 0, 15));
+        var demo = ActionButton(T("进入演示", "Try demo"), () => finish(SetupChoice.Demo), "play");
+        var demoNote = AccountNote(T("用模拟数据体验，不读取你的账号或会话记录。", "Explore with sample data. The demo never reads your account or sessions."));
+        content.Children.Add(Pad(Box(Col("* a", demoNote, Pad(demo, 12)), Tint, 10, 12), 0, 12));
 
         var label = Txt("", 12.5, Sub, true);
         var dot = Dot(Dim);
@@ -171,7 +180,6 @@ public partial class Dashboard
         }
         var fileText = ReadablePath(T("Codex 程序位置", "Codex executable path"));
         var pathBox = Box(fileText, Light, 7, 10);
-        CheckBox? import = null;
         Button accept = null!;
         accept = ActionButton(T("连接并同步", "Connect and sync"), () => Connect(false), "check", true);
         var history = ActionButton(T("仅查看本机历史", "Local history only"), () => Connect(true), "clock");
@@ -182,10 +190,11 @@ public partial class Dashboard
             bool explicitPath = !string.IsNullOrEmpty(selected);
             candidate = IsSample ? "codex.exe" : CliLocator.Detect(selected);
             bool found = candidate != null;
-            dot.Fill = B(found ? Sea : Gold);
-            label.Text = found ? candidate == CliLocator.Selected && !IsSample ? T("已确认", "Approved") : T("待确认", "Pending approval") :
+            bool approved = found && !IsSample && string.Equals(candidate, CliLocator.Selected, StringComparison.OrdinalIgnoreCase);
+            dot.Fill = B(approved ? Sea : found ? Blue : Gold);
+            label.Text = approved ? T("已确认", "Approved") : found ? T("待确认", "Pending approval") :
                 explicitPath ? T("路径失效，请重新选择", "Unavailable. Select again.") : T("未找到程序", "Not found");
-            label.Foreground = B(found ? Teal : Warm);
+            label.Foreground = B(approved ? Teal : found ? Purple : Warm);
             fileText.Text = IsSample ? @"C:\Example\Codex\codex.exe" :
                 candidate ?? (explicitPath ? selected : T("可手动选择可信的 codex.exe，或仅查看历史记录。", "Select a trusted codex.exe or view local history only."));
             fileText.ToolTip = fileText.Text;
@@ -245,7 +254,7 @@ public partial class Dashboard
             }
             if (import?.IsChecked == true)
             {
-                if (!Paths.TryImportLegacy(Paths.LegacyRoot, Paths.ProfileId, approved, prefs.Language))
+                if (importProfile != Paths.ProfileId || !Paths.TryImportLegacy(Paths.LegacyRoot, importProfile, approved, prefs.Language))
                 {
                     MessageBox.Show(Window.GetWindow(content),
                         T("旧资料不完整、无法验证或目标档案已有内容。未合并资料，旧文件保留。可取消勾选后新建档案。", "Some records could not be verified or the target is not empty. Nothing was merged. Uncheck import to start fresh."),
@@ -253,8 +262,8 @@ public partial class Dashboard
                     return;
                 }
                 ReloadImportedProfile();
-                import.IsChecked = false;
                 import.IsEnabled = false;
+                import.IsChecked = false;
             }
             bool changed = CliLocator.Selected != approved;
             var previous = (prefs.ProfileId, prefs.LocalAccess, prefs.HistoryOnly, prefs.CodexExecutable ?? "");
@@ -276,17 +285,11 @@ public partial class Dashboard
             finish(SetupChoice.Local);
         }
 
-        var program = Stack(
-            Col("* a", Txt("Codex CLI", 14, Ink, true), Row(dot, Pad(label, 6))),
-            Pad(pathBox, 0, 10, 0, 10),
-            Row(browse, Pad(automatic, 8)));
-        content.Children.Add(PanelCard(program, 15));
-
         string rootLabel = IsSample ? T("默认目录  ·  .codex", "Default folder  ·  .codex") :
             string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CODEX_HOME"))
                 ? T("默认目录  ·  .codex", "Default folder  ·  .codex") : T("使用 CODEX_HOME", "Using CODEX_HOME");
         var home = Txt(rootLabel, 12, Sub);
-        string? logRoot = null;
+        string? logRoot = IsSample ? @"C:\Example\.codex" : null;
         string? detailsWarning = null;
         if (!IsSample)
         {
@@ -304,7 +307,7 @@ public partial class Dashboard
         }
         var details = Stack(Col("* a", Txt(T("本机数据", "Local data"), 14, Ink, true), home));
         var rootText = ReadablePath(T("数据根目录", "Data folder"));
-        rootText.Text = IsSample ? @"C:\Example\.codex" : logRoot ?? "";
+        rootText.Text = logRoot ?? "";
         details.Children.Add(Pad(Box(rootText, Light, 7, 9), 0, 7));
         if (detailsWarning != null)
         {
@@ -314,32 +317,59 @@ public partial class Dashboard
             automatic.IsEnabled = false;
             browse.IsEnabled = false;
         }
-        if (!welcome && logRoot != null)
+        if (!welcome && !IsSample && logRoot != null)
         {
             var logs = Directory.Exists(Path.Combine(logRoot, "sessions")) ||
                 Directory.Exists(Path.Combine(logRoot, "archived_sessions"));
             string dataStatus = logs ? T("已找到会话目录", "Session folder found") : T("未找到会话目录", "Session folder missing");
-            string connection = getting ? T("查询中", "Checking") : Active() != null && !fallback ? T("已获取额度", "Quota synced") : T("额度尚未同步", "Quota pending");
+            string connection = HistoryOnly ? T("仅本机历史", "Local history only") :
+                getting ? T("查询中", "Checking") : Active() != null && !fallback ? T("已获取额度", "Quota synced") : T("额度尚未同步", "Quota pending");
             details.Children.Add(Pad(Txt(dataStatus + "   ·   " + connection, 12, Sub), 0, 7));
         }
-        details.Children.Add(Pad(AccountNote(T("两种模式均读取上方目录的会话日志并保存统计索引。仅查看历史不会运行 Codex。连接后将运行已确认的程序查询账号和额度，可能联网。", "Both modes read session logs here and save a local index. History only never runs Codex. Connecting runs the approved program and may go online for account and quota data.")), 0, 7));
-        if (welcome && !IsSample && logRoot != null && Paths.HasLegacy)
+        details.Children.Add(Pad(AccountNote(T("两种本机模式都会读取此目录中的会话日志并保存统计索引。选择「仅查看本机历史」不会运行 Codex。", "Both local modes read session logs here and save a local index. Choose “Local history only” to view usage without running Codex.")), 0, 7));
+        if (welcome && logRoot != null && (IsSample ? sampleLegacy : Paths.HasLegacy))
         {
+            importProfile = Paths.IdFor(logRoot);
             string title = T("我确认旧资料全部来自上方目录，导入旧档案", "I confirm all old records belong here. Import them.");
-            import = new CheckBox { Content = AccountNote(title), Foreground = B(Ink), IsChecked = false };
+            import = new CheckBox
+            {
+                Name = "LegacyImport",
+                Content = AccountNote(title, Ink),
+                Foreground = B(Ink),
+                IsChecked = selection.Imports(importProfile)
+            };
             AutomationProperties.SetName(import, title);
-            details.Children.Add(Pad(import, 0, 10));
-            details.Children.Add(Pad(AccountNote(T("旧版未绑定目录。导入账号、任务、轨迹与月报，保留原件。不会继承程序授权、标题、联网汇率或提醒。不确定来源时请勿勾选。", "Older data was not tied to a folder. Import accounts, tasks, readings and months, keeping originals. CLI approval, titles, online rates and alerts stay off. Leave unchecked if unsure."), Warm), 0, 6));
+            var status = Txt("", 12, Sub, true);
+            void UpdateImport()
+            {
+                status.Text = !import.IsEnabled ? T("已导入", "Imported") : import.IsChecked == true
+                    ? T("启用本机数据时导入", "Import with local data") : T("不导入", "Skip import");
+                status.Foreground = B(import.IsChecked == true ? Purple : Sub);
+                AutomationProperties.SetItemStatus(import, status.Text);
+            }
+            import.Checked += (_, _) => UpdateImport();
+            import.Unchecked += (_, _) => UpdateImport();
+            UpdateImport();
+            details.Children.Add(Pad(Divider(), 0, 10, 0, 10));
+            details.Children.Add(Col("* a", Txt(T("发现旧档案", "Legacy profile found"), 13, Ink, true), status));
+            details.Children.Add(Pad(import, 0, 7));
+            details.Children.Add(Pad(AccountNote(T("旧版未绑定目录，来源不明请勿勾选。导入账号、任务、额度轨迹和月报，保留原件。程序授权、标题、联网汇率和提醒不会继承。", "Older data was not tied to a folder. Skip if unsure. Import copies accounts, tasks, quota readings and reports. It keeps originals and excludes CLI approval, titles, online rates and alerts."), Warm), 0, 5));
         }
-        details.Children.Add(Pad(AccountNote(T("演示模式使用模拟数据，不读取你的账号或会话记录。", "Demo mode uses generated data and never reads your account or sessions.")), 0, 6));
-        content.Children.Add(Pad(PanelCard(details, 15), 0, 14));
+        content.Children.Add(Pad(PanelCard(details, 14), 0, 12));
 
-        var demo = ActionButton(T("进入演示", "Try demo"), () => finish(SetupChoice.Demo), "play");
+        var program = Stack(
+            Col("* a", Txt("Codex CLI", 14, Ink, true), Row(dot, Pad(label, 6))),
+            Pad(pathBox, 0, 8, 0, 8),
+            Row(browse, Pad(automatic, 8)),
+            Pad(AccountNote(T("选择「连接并同步」后，助手会运行你确认的程序查询已登录的账号和额度，可能联网。", "“Connect and sync” runs the approved program to check your signed-in account and quota. It may go online.")), 0, 8));
+        if (!welcome)
+            program.Children.Add(Pad(AccountNote(T("保存后立即重新同步。如暂时无法获取额度，请先在 Codex 中完成登录。", "Saving starts a new sync. If quota data is unavailable, sign in to Codex first.")), 0, 5));
+        content.Children.Add(Pad(PanelCard(program, 14), 0, 12));
+
         var cancel = ButtonEl(Txt(welcome ? T("退出", "Exit") : T("取消", "Cancel"), 12.5, Sub, true),
             () => finish(SetupChoice.Cancel), welcome ? T("退出助手", "Exit app") : T("放弃更改", "Discard changes"), Clear, 7, 7);
-        content.Children.Add(Pad(Col("a * a", cancel, new Grid(), demo), 0, 12));
-        content.Children.Add(Pad(Col("* a a", new Grid(), history, Pad(accept, 8)), 0, 8));
-        content.Width = 456;
+        content.Children.Add(Pad(Col("a * *", cancel, Pad(history, 10), Pad(accept, 10)), 0, 14));
+        content.Width = 466;
         if (detailsWarning == null)
             Detect();
         return Pad(content, 21, 20, 21, 18);
@@ -347,7 +377,7 @@ public partial class Dashboard
 
     FrameworkElement EmptyGuide(bool connected)
     {
-        bool sample = IsSample;
+        bool sample = IsSample && !HistoryOnly;
         bool found = sample || !HistoryOnly && (connected || CliLocator.IsExecutable(CliLocator.Selected));
         bool history = windows.Count > 0;
         var title = sample ? T("暂无演示用量", "No demo activity") :
@@ -355,7 +385,9 @@ public partial class Dashboard
             connected ? T("已连接，当前周期暂无本机用量", "Connected. No local activity this cycle.") :
             !found ? T("未找到 Codex 程序", "Codex not found") : T("暂未同步账号额度", "Account quota unavailable");
         var note = sample ? T("可返回本机模式查看自己的账号。", "Use local mode to view your account.") :
-            HistoryOnly ? T("当前不运行 Codex。可在连接设置中确认程序位置并启用额度查询。", "Codex is disabled. Approve an executable in Connection settings to query quota.") :
+            HistoryOnly ? (history
+                ? T("在「周期历史」选择一个周期即可查看用量。助手不会运行 Codex。如需查询实时额度，请打开「连接设置」。", "Choose a cycle in History to view usage. This mode never runs Codex. For live quota, open Connection settings.")
+                : T("尚未找到本机周期记录。请在「连接设置」核对数据目录，再重新扫描。扫描不会运行 Codex 或查询账号额度。", "No local cycles found. Check the data folder in Connection settings, then rescan. This does not run Codex or check your quota.")) :
             connected ? T("完成一次 Codex 请求后，助手会自动更新。若已有使用记录，请检查 CODEX_HOME 是否指向对应的日志目录。", "Usage updates after your next Codex request. If sessions already exist, check that CODEX_HOME points to the correct profile.") :
             !found ? T("请安装并登录 Codex，或在连接设置中指定 codex.exe。你也可以先使用演示模式。", "Install and sign in to Codex, select codex.exe in Connection settings, or try the demo.") :
             T("请确认 Codex 已登录且网络可用，然后重新同步。历史记录可在本地查看。", "Check your sign-in and network connection, then sync again. Saved history is available locally.");
@@ -364,6 +396,14 @@ public partial class Dashboard
             actions.Children.Add(Pad(ActionButton(name, action, icon, strong), 0, 0, 8, 6));
         if (sample)
             Add(T("使用本机数据", "Use local data"), OpenSetup, "swap", true);
+        else if (HistoryOnly)
+        {
+            if (history)
+                Add(T("周期历史", "Cycle history"), () => Go(3), "clock", true);
+            Add(T("重新扫描本机记录", "Rescan local activity"), Manual, "refresh", !history);
+            Add(T("连接设置", "Connection settings"), OpenSetup, "settings");
+            Add(T("进入演示", "Try demo"), LaunchDemo, "play");
+        }
         else
         {
             if (found)
@@ -373,9 +413,11 @@ public partial class Dashboard
                 Add(T("周期历史", "Cycle history"), () => Go(3), "clock");
             Add(T("进入演示", "Try demo"), LaunchDemo, "play");
         }
-        return PanelCard(Stack(
+        var card = PanelCard(Stack(
             Row(Box(Icon(connected ? "check" : "info", connected ? Teal : Purple, 18),
                 connected ? Aqua : Tint, 8, 7), Pad(Txt(title, 16, Ink, true), 10)),
             Pad(AccountNote(note), 0, 12, 0, 15), actions), 22);
+        card.VerticalAlignment = VerticalAlignment.Top;
+        return card;
     }
 }

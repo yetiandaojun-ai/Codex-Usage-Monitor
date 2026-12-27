@@ -36,7 +36,7 @@ public partial class Dashboard
         task = MeasuringHere ? CurrentMeasurement?.Id : null
     });
     long AuthStamp() => HistoryOnly || IsSample ? 0 : source.LoginVersion();
-    bool SafeToShare => ready && !loginUnverified && !fetchFailed && accounts.IsAvailable && !accounts.SaveFailed &&
+    bool SafeToShare => ready && !CheckingIdentity && !fetchFailed && accounts.IsAvailable && !accounts.SaveFailed &&
         (page >= 3 || !ViewConflict && viewing != null) && JobExportReady;
     ExportTicket? PrepareExport(bool aggregate = false)
     {

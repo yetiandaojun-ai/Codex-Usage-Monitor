@@ -10,6 +10,10 @@ using System.Threading.Tasks;
 
 namespace UsageDesk;
 
+// The auth file timestamp may be unchanged when the service reports a
+// different identity during the two reads. Do not treat this as an outage.
+sealed class QuotaIdentityChangedException() : IOException(T("账号正在切换，稍后重试", "Account changed. Try again shortly."));
+
 static class Quota
 {
     public static async Task<Limit> Fetch(CancellationToken shutdown) =>
@@ -205,7 +209,7 @@ static class Quota
             clientInfo = new
             {
                 name = "codex_usage_desk",
-                version = "3.3.0"
+                version = "3.3.1"
             },
             capabilities = new
             {
@@ -232,7 +236,7 @@ static class Quota
         if (windows.Count == 0)
             throw new InvalidDataException(T("未取得登录账号的额度", "Could not read quota for this account"));
         if (before != await Identity(4).ConfigureAwait(false))
-            throw new InvalidDataException(T("账号正在切换，稍后重试", "Account changed. Try again shortly."));
+            throw new QuotaIdentityChangedException();
         long confirmed = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         windows.RemoveAll(q => q.Reset <= confirmed);
         var reading = Limit.Preferred(windows)

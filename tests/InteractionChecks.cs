@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -6,6 +7,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace UsageDesk;
@@ -102,21 +104,10 @@ public partial class Dashboard
         Render(true);
         SelectPage(5);
         Check(daySelected == originalDay && dayIndex == 1, "daily reselect");
-        var previous = windows.FirstOrDefault(x => !SameView(x, Active()));
-        if (previous != null)
-        {
-            priorWindow = picked;
-            priorPeriod = period;
-            picked = previous;
-            period = 0;
-            Zoom(Unix(originalDay), Unix(originalDay.AddDays(1)));
-            SelectPage(2);
-            Check(picked == null && period == 1, "leave daily drilldown restores prior range");
-        }
-        else
-            Go(2);
+        CheckDailyNavigation();
         daySelected = null;
         dayIndex = 0;
+        Go(2);
         SelectPeriod(0);
         group = 1;
         Render(true);
@@ -129,6 +120,7 @@ public partial class Dashboard
         Check(page == 2 && group == 1, "back to breakdown");
         group = 0;
         Go(3);
+        var previous = windows.FirstOrDefault(x => !SameView(x, Active()));
         if (previous != null)
         {
             historyPage = Math.Min(1, (windows.Count - 1) / 8);
@@ -159,6 +151,80 @@ public partial class Dashboard
         noticeUntil = 0;
         Go(0);
         await Layout();
-        File.WriteAllText(outputPath + ".interaction.txt", "PASS navigation / page validation enter escape / repeated filters / scope / drilldown / settings / export safety");
+        File.WriteAllText(outputPath + ".interaction.txt", "PASS navigation / page validation enter escape / repeated filters / scope / daily history and current cycle returns with export IDs / settings / export safety");
+    }
+
+    void CheckDailyNavigation()
+    {
+        static IEnumerable<Button> Buttons(DependencyObject root)
+        {
+            if (root is Button button)
+            {
+                yield return button;
+                yield break;
+            }
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+                foreach (var child in Buttons(VisualTreeHelper.GetChild(root, i)))
+                    yield return child;
+        }
+        void Click(DependencyObject root, string label)
+        {
+            UpdateLayout();
+            var button = Buttons(root).Single(b => b.IsVisible && b.IsEnabled &&
+                AutomationProperties.GetName(b).Contains(label, StringComparison.Ordinal));
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        }
+        void CheckExport(IEnumerable<Entry> rows, string step)
+        {
+            var expected = rows.Select(x => x.Id).Order().ToArray();
+            var ticket = PrepareExport();
+            StateTests.Check(expected.Length > 0 && ticket != null && ExportStillValid(ticket) &&
+                expected.SequenceEqual(ticket.Rows.Select(x => x.Id).Order()), "daily export IDs: " + step);
+        }
+
+        // Two sample cycles of the same plan overlap on this day. Switch cycles
+        // in both directions so an accidental fallback to the active one fails.
+        var day = DateTime.Today.AddDays(-2);
+        var yesterday = day.AddDays(1);
+        var active = Active()!;
+        var past = windows.Take(8).First(w => w.Plan == active.Plan && !SameView(w, active) &&
+            book.Collect(w, Now).Any(r => r.Time.Local().Date == day));
+        foreach (bool historical in new[] { true, false })
+        {
+            var origin = historical ? past : active;
+            var destination = historical ? active : past;
+            Click(nav, Pages[3]);
+            Click(body, DateLabel(origin.Start));
+            if (!historical)
+            {
+                UpdateLayout();
+                Segments(periodStrip).Single(b => AutomationProperties.GetName(b) == Periods[2]).IsChecked = true;
+            }
+            int originalPeriod = historical ? 0 : 2;
+            var originalRows = book.Collect(origin, Now).Where(r => historical || r.Time.Local().Date == yesterday).ToList();
+            CheckExport(originalRows, "before drilldown");
+            foreach (bool back in new[] { false, true })
+            {
+                string route = (historical ? "history" : "yesterday") + (back ? " via back to day" : " via costs");
+                Click(nav, Pages[5]);
+                if (daySelected.HasValue)
+                    Click(body, T("返回按天汇总", "Daily summary"));
+                Click(body, day.ToString("yyyy-MM-dd", US));
+                var selectedRows = exportList.ToArray();
+                Click(body, DateLabel(destination.Reset));
+                StateTests.Check(page == 1 && backPage == 5 && period == 0 && SameView(destination, viewing), "daily sessions: " + route);
+                CheckExport(book.Collect(destination, Now).Where(r => r.Time.Local().Date == day), "daily sessions " + route);
+                if (back)
+                {
+                    Click(body, T("回到当天", "Back to day"));
+                    StateTests.Check(page == 5 && daySelected == day && period == originalPeriod && SameView(origin, viewing), "daily return: " + route);
+                    CheckExport(selectedRows, "day restored " + route);
+                }
+                Click(nav, Pages[back ? 0 : 2]);
+                StateTests.Check(page == (back ? 0 : 2) && period == originalPeriod && (historical ? SameView(origin, picked) : picked == null)
+                    && SameView(origin, viewing) && backPage == -1 && zoomStart == null && zoomEnd == null, "daily scope: " + route);
+                CheckExport(originalRows, route);
+            }
+        }
     }
 }

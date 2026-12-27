@@ -119,7 +119,7 @@ public partial class Dashboard
     void HistoryTools()
     {
         var keys = windows.Select(w => w.Plan).Distinct().OrderBy(k => k == "" ? int.MaxValue : PlanRank(k)).ThenBy(k => k, StringComparer.Ordinal).ToArray();
-        string key = Dark + "|" + English + "|" + string.Join("|", keys);
+        string key = Dark + "|" + English + "|" + HistoryOnly + "|" + (Active() != null) + "|" + string.Join("|", keys);
         if (historyToolsHost == null || historyToolsKey != key || !ReferenceEquals(container.Child, historyToolsHost))
         {
             historyToolsKey = key;
@@ -142,7 +142,10 @@ public partial class Dashboard
             }
             var left = Col("a *", Pad(Txt(T("套餐", "Plan"), 12.5, Sub, true), 0, 0, 9), FilterStrip(group, T("历史套餐筛选", "Filter cycles by plan")));
             left.HorizontalAlignment = HorizontalAlignment.Left;
-            historyToolsHost = Pad(Col("* a", Pad(left, 0, 0, 12), ActionButton(T("返回当前周期", "Current cycle"), () => SetWindow(null), "back")), 22, 13, 22, 13);
+            var action = HistoryOnly ? ActionButton(T("扫描本机记录", "Rescan logs"), Manual, "refresh") :
+                Active() == null ? ActionButton(T("重新同步", "Retry"), Manual, "refresh") :
+                ActionButton(T("返回当前周期", "Current cycle"), () => SetWindow(null), "back");
+            historyToolsHost = Pad(Col("* a", Pad(left, 0, 0, 12), action), 22, 13, 22, 13);
             container.Child = historyToolsHost;
         }
         updatingFilterState = true;

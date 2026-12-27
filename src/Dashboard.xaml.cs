@@ -243,7 +243,10 @@ public partial class Dashboard : Window
                     e.Handled = true;
                     return;
                 }
-                if (Keyboard.FocusedElement is UsageChart chart && chart.HasDetail)
+                // The focused chart owns the first Escape. Bubble the key to
+                // its selection handler before considering page navigation.
+                if (e.OriginalSource is BalanceChart { HasSelection: true } or UsageChart { HasDetail: true } ||
+                    Keyboard.FocusedElement is BalanceChart { HasSelection: true } or UsageChart { HasDetail: true })
                     return;
                 if (mini)
                     ToggleMini();
@@ -340,7 +343,7 @@ public partial class Dashboard : Window
         m.Items.Add(T("切换迷你窗口", "Toggle floating window"), null, (_, _) => { ShowWindow(); ToggleMini(); });
         m.Items.Add(T("窗口置顶 / 取消", "Toggle always on top"), null, (_, _) => Pin());
         FloatTray(m);
-        m.Items.Add(T("刷新额度", "Refresh quota"), null, (_, _) => Manual());
+        m.Items.Add(HistoryOnly ? T("重新扫描本机记录", "Rescan local activity") : T("刷新额度和用量", "Refresh quota and usage"), null, (_, _) => Manual());
         m.Items.Add(T("退出", "Exit"), null, (_, _) => { closing = true; Close(); });
         return m;
     }
@@ -481,7 +484,7 @@ public partial class Dashboard : Window
         var q = Active();
         if (headerAccount != null)
         {
-            var caption = ViewAccountLabel();
+            var caption = HeaderAccountName;
             if (caption != headerAccount.Text)
             {
                 headerAccount.Text = caption;
@@ -492,37 +495,13 @@ public partial class Dashboard : Window
             plan.Text = q?.Title ?? "Codex";
         if (meterLabel != null)
             meterLabel.Text = MeasurementText;
-        if (measureButton != null && compactNav)
+        if (measureButton != null && compactNav && !HistoryOnly)
             measureButton.ToolTip = MeasurementText;
         if (measureDuration != null && CurrentMeasurement is { Running: true } p)
             measureDuration.Text = T("计量中  ·  ", "Running  ·  ") + p.Elapsed(Now);
         UpdateSettingsStatus();
-        if (netStatus != null)
-        {
-            netStatus.Text = HistoryOnly ? T("仅本机历史", "Local only") : IsSample ? T("演示模式", "Demo") : getting ? T("同步中…", "Syncing…") : q == null ? T("额度未同步", "No quota") : fallback ? T("上次快照", "Snapshot") : T("已连接", "Connected");
-            netStatus.Foreground = B(offline || q == null ? Warm : Teal);
-            if (syncDot != null)
-                syncDot.Fill = B(getting ? Blue : offline || q == null ? Gold : Sea);
-        }
-        if (footer != null)
-            footer.Text = IsSample ? T("演示模式  ·  未连接本机账号", "Demo  ·  No local account connected") : !ready ? T("本机统计准备中", "Preparing local usage") : T($"本机 {Clock(lastCheck)}    额度 {Clock(live?.Stamp ?? 0)}", $"Local {Clock(lastCheck)}    Quota {Clock(live?.Stamp ?? 0)}") + (fallback && q != null ? T("（上次同步）", " (cached)") : "");
-
+        RenderSyncStatus(q);
         if (clock != null)
             clock.Text = q == null ? T("等待额度数据", "Waiting for quota") : Duration(q.Reset - Now);
-        if (statusMsg != null)
-        {
-            string msg = noticeUntil > Now ? notice! : fetchFailed ? T("读取失败，正在重试", "Read failed, retrying") : offline ? T("额度查询失败，点击查看", "Quota unavailable") : ratesBad ? T("价格已回退，点击查看", "Using fallback prices") : alertError ?? (errors > 0 ? T($"{errors} 处读取异常", $"{errors} read errors") : stats.Unpriced > 0 ? T($"{stats.Unpriced} 笔未定价", $"{stats.Unpriced} unpriced") : unknown > 0 ? T($"{unknown} 笔待确认", $"{unknown} pending") : IsSample ? T("模拟数据", "Sample data") : T("用量已同步", "Synced"));
-            if (prefs.SaveBlocked)
-                msg = T("设置只读，请重新打开以恢复", "Settings read-only. Reopen to recover.");
-            else if (HistoryOnly && noticeUntil <= Now)
-                msg = T("仅本地记录，未查询账号", "Local history only");
-            else if (accountId == 0 && live != null && noticeUntil <= Now)
-                msg = T("身份未确认，已隔离账号统计", "Unverified account. Usage isolated.");
-            else if (accountOverlap && picked == null && page < 3 && noticeUntil <= Now)
-                msg = T("周期归属冲突，未计入用量", "Cycle conflict. Usage excluded.");
-            statusMsg.Text = msg;
-            statusMsg.ToolTip = msg;
-            statusMsg.Foreground = B(offline || fetchFailed || errors > 0 || ratesBad || stats.Unpriced > 0 ? Warm : Sub);
-        }
     }
 }

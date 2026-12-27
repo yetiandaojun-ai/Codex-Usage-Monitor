@@ -4,9 +4,9 @@
 
 A Windows desktop dashboard for Codex. See quota remaining, inspect which projects use the most tokens, and compare estimated API costs across tasks. **Independent community software.** Switch between English and Simplified Chinese at first launch or in settings.
 
-**3.3.0 local release candidate** · Windows x64 · .NET 8 WPF · [MIT](LICENSE)
+**3.3.1 local release candidate** · Windows x64 · .NET 8 WPF · [MIT](LICENSE)
 
-This guide describes the unpublished 3.3.0 build. See the [latest public release](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/latest) for available downloads and checksums. Read the [upgrade notes](CHANGELOG.md) before importing existing data.
+This guide describes the [3.3.1 candidate](CHANGELOG.md). It has not been uploaded or published. See the [latest public release](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/latest) for available versions, downloads and checksums.
 
 ![Dashboard with a quota gauge, time series, cost breakdown and synthetic usage](docs/images/overview-en.png)
 
@@ -25,7 +25,13 @@ The demo generates 11 quota periods, 352 sessions and 10,648 requests in memory.
 | `…-win-x64-portable.zip` | Includes the runtime. Start here on a new PC. |
 | `…-win-x64-lite.zip` | Smaller download for PCs with the x64 .NET 8 Desktop Runtime. |
 
-The source ZIP requires a build. Press **F5** in a local profile to reread plain and compressed logs from the beginning. Large profiles can take a while.
+The source ZIP requires a build. Before upgrading, exit the old version from the tray and back up the monitor’s data. Versions 3.3.0 and 3.3.1 share the same profile for a given `CODEX_HOME`. If upgrading directly from 3.2.1, [review the import choice](docs/installation.md) before enabling the folder for the first time.
+
+## Read the quota windows
+
+An account can have both a short limit and a weekly limit. If **0% remains in the five-hour window and 42% remains for the week**, the short limit still applies until it resets. Each percentage has its own scale. Check the window name next to a forecast or reset time.
+
+Open **Quota tracker** to see the windows separately. In sync mode, a reset in either window triggers a refresh. If sync fails, the floating account view marks saved readings and still applies valid short-window limits. **Local history only** skips account queries even on **F5**. Open **Connection settings** to enable sync.
 
 ## Make the dashboard yours
 
@@ -38,8 +44,9 @@ Sign-in startup and online exchange rates are off by default. The demo leaves Wi
 
 ## What the numbers mean
 
-- **Quota** comes from the signed-in Codex client and can include usage on other devices. A short window can run out while the weekly balance is positive. When identity is uncertain, confirmed accounts keep their last known readings. The app never switches accounts or spends reset credits.
-- **Attribution** uses deduplicated responses. Conflicting periods pause affected account totals and exports. Resolve the conflict and reopen the view if a save is cancelled.
+- **Quota** comes from the signed-in Codex client and can include usage on other devices. While sign-in is pending or identity is unavailable, an earlier account snapshot cannot confirm the current balance. The app never switches accounts or spends reset credits.
+- **Attribution** uses deduplicated responses. Conflicting periods pause affected account totals and exports. When you open a session from **Daily usage** and move on to **Costs**, the app restores your earlier cycle. Check the account, cycle and time range before exporting.
+- **F5** rereads plain and compressed logs from the beginning. Large profiles can take a while. If the status bar reports a read failure, cached totals may be out of date.
 - **Token totals** include cached reads. Net tokens remove cached input. Reasoning is already part of model output. Filter by day, cycle, session, model, speed or project.
 - **API equivalents** use the editable [rate card](src/rates.json) and exclude unpriced requests. Speed multipliers on the rate card cannot tell you how much subscription quota you spent.
 - **Forecasts** use recent observed changes. Select a 15-minute, one-hour or three-hour window. Sparse data, other devices and changes in workload can affect the estimate.
@@ -59,7 +66,7 @@ Press **Ctrl + M** to toggle the floating window. Choose a live view, a single l
 
 ## Local data and permissions
 
-Review the data folder on first launch. Each `CODEX_HOME` has its own consent, settings, account ledger and reports. Import a previous profile only if all its records belong to this folder. The index is rebuilt from available logs.
+Review the data folder on first launch. Each `CODEX_HOME` has its own consent, settings, account ledger and reports. Import a 3.2.1 profile only if all its records belong to this folder. Import keeps the originals and rebuilds the index from available logs.
 
 **Local history only** reads and indexes logs without launching Codex. For **Connect and sync**, also confirm the full path to a trusted `codex.exe`. If it moves, review the new path under **General → Connection settings**. **The CLI can use the network.** Session titles are opt-in. Review [data handling](docs/privacy.md) before sharing anything.
 

@@ -10,7 +10,7 @@
     <Product>Codex Usage Monitor</Product>
     <Authors>Codex Usage Monitor contributors</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <Version>3.3.0</Version>
+    <Version>3.3.1</Version>
     <RootNamespace>UsageDesk</RootNamespace>
     <ApplicationIcon>meter.ico</ApplicationIcon>
     <DebugType>none</DebugType>

@@ -73,6 +73,12 @@ internal static class CliTests
         var b = Id(Path.Combine(temp, "other"));
         Check(a == Id(" ") && a == Id(Path.Combine(temp, "folder", "..", ".CODEX") + "\\") && a != b,
             "equivalent Windows roots share settings, distinct roots do not");
+        var first = new Dashboard.SetupSelection(bundled);
+        var confirmed = new Dashboard.SetupSelection(bundled, a);
+        Check(!first.Imports(a) && !first.Imports(null) && confirmed.Imports(Id(Path.Combine(temp, ".CODEX"))),
+            "a welcome redraw only restores an explicit import for the same profile");
+        Check(!confirmed.Imports(b) && !confirmed.Imports(null) && !confirmed.Imports(""),
+            "a changed or invalid target clears the import choice");
         try
         {
             Id("relative");

@@ -19,7 +19,9 @@ Codex Usage Monitor 是独立的 Windows 工具。界面里的账号额度来自
 
 启动时确定 `CODEX_HOME`，未设置时使用 `%USERPROFILE%\.codex`。授权、标题开关、账号账本、索引、任务和月报按规范化绝对路径分开保存。换到未经确认的目录时，登录启动不会自动读取其中的会话。路径相同但目录内容被替换时，助手无法据此识别数据来源已变。
 
-旧版共享档案不含可靠的目录绑定。首次设置时，仅当所有旧资料都属于当前目录才勾选导入。助手校验后复制旧设置、账号、任务、额度轨迹和月报，保留原件并重建索引。旧的 CLI 授权、显示标题和联网汇率不会自动开启。导入无法验证或新档案非空时不合并。
+3.3.0 与 3.3.1 在同一 `CODEX_HOME` 下共用档案。3.2.1 的共享档案不含可靠的目录绑定。首次设置时，仅当所有旧资料都属于当前目录才勾选导入。切换语言时，勾选状态只在本次欢迎页、同一目标目录下保留。启用本机历史或同步时才会执行导入。
+
+助手校验后复制旧设置、账号、任务、额度轨迹和月报，保留原件并重建索引。旧的 CLI 授权、显示标题、联网汇率和提醒不会自动继承。导入无法验证或新档案非空时不合并。
 
 自动检测只提出候选。同步绑定的是你确认过的完整路径，程序失效时不自动改用另一个候选。助手未验证该路径下程序的数字签名或内容指纹，无法识别原地替换。请选择你信任且受保护的安装目录。
 
@@ -65,7 +67,9 @@ Opening a demo from a connected window leaves the original process running. Exit
 
 **Local history only** reads session logs and saves an index without launching Codex. **Connect and sync** additionally launches the approved CLI to query the account and rate limits, which may use the network. Auto-detection suggests a path. Approval binds to that path and does not verify signatures or detect in-place replacements. Choose a trusted installation directory.
 
-Each normalized `CODEX_HOME` path has a separate profile. An unset variable selects `%USERPROFILE%\.codex`. Replacing data at the same path does not change the profile. Import older data only if all records belong to that directory. An import keeps the originals, rebuilds the index and requires fresh approval for the CLI, titles and online rates.
+Each normalized `CODEX_HOME` path has a separate profile. An unset variable selects `%USERPROFILE%\.codex`. Replacing data at the same path does not change the profile. Versions 3.3.0 and 3.3.1 use the same profile for that path.
+
+Import a shared 3.2.1 profile only if all records belong to that directory. Switching languages keeps the checkbox state for the same folder within the current welcome dialog. Import runs when you enable a local mode. It keeps the originals and rebuilds the index. CLI approval, title display, online rates and alerts require new choices.
 
 The monitor checks the authentication file's modification time, processes the email in memory to compute a salted identifier and stores the salt locally. The local index stores request metadata. Project grouping uses the final directory name in memory. Conversation titles require an explicit opt-in and a compatible read-only SQLite database. The app has no analytics uploader.
 

@@ -180,9 +180,9 @@ internal static class ProtocolTests
             var bad = new Channel(script);
             Fails<T>(Quota.Run(bad, default, key, timeout), bad, label);
         }
-        Reject<InvalidDataException>(init + Identity(3, a) + legacy + Identity(4, "other@example.invalid"), "switch", salt);
-        Reject<InvalidDataException>(init + Identity(3, null) + legacy + Identity(4, a), "login", salt);
-        Reject<InvalidDataException>(init + Identity(3, a) + legacy + Identity(4, null), "logout", salt);
+        Reject<QuotaIdentityChangedException>(init + Identity(3, a) + legacy + Identity(4, "other@example.invalid"), "switch", salt);
+        Reject<QuotaIdentityChangedException>(init + Identity(3, null) + legacy + Identity(4, a), "login", salt);
+        Reject<QuotaIdentityChangedException>(init + Identity(3, a) + legacy + Identity(4, null), "logout", salt);
         Reject<InvalidDataException>(init + Modern(expired, expired), "expired quota");
         Reject<InvalidDataException>(init + error, "RPC error");
         Reject<InvalidDataException>(init + Reply(2, new

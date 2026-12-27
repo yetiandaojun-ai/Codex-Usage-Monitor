@@ -211,6 +211,36 @@ public partial class Dashboard
                     SelectReport(0);
                 }
             }
+            var originalLimits = liveWindows;
+            try
+            {
+                var primary = live!;
+                var cap = primary with
+                {
+                    Minutes = 300,
+                    Used = 100,
+                    Reset = Now + 1800,
+                    Stamp = Now
+                };
+                liveWindows = new() { primary, cap };
+                Go(0);
+                await Inspect("dual", extra);
+                Go(6);
+                FocusAccount(accountId);
+                await Inspect("dual-account", extra);
+                FocusAccount(null);
+                Go(7);
+                await Inspect("dual-monitor", extra);
+                Go(4);
+                SelectSettingsPage(3);
+                await Inspect("dual-alerts", extra);
+                SelectSettingsPage(0);
+            }
+            finally
+            {
+                liveWindows = originalLimits;
+                Go(0);
+            }
         }
         // Repeated SizeChanged events must not reset the working set, even mid-gesture.
         Go(1);

@@ -40,7 +40,10 @@ public partial class Dashboard
     int? accountFocus;
     bool accountOverlap, returnAccounts;
     double accountsY, accountListY;
-    string ActiveAccountLabel() => Active() == null ? "" : loginUnverified || accountId == 0 ? T("身份待确认", "Unverified") : accounts.Find(accountId)?.Name ?? T("当前账号", "Current account");
+    bool IsActiveAccount(AccountPeriod p) => !HistoryOnly && !CheckingIdentity && accountId > 0 &&
+        p.Owner?.Id == accountId && SameView(p.Window, Active());
+    string ActiveAccountLabel() => CheckingIdentity ? T("身份待确认", "Unverified") : Active() == null ? "" :
+        accounts.Find(accountId)?.Name ?? T("当前账号", "Current account");
     string ViewAccountLabel()
     {
         if (picked == null)
@@ -113,18 +116,21 @@ public partial class Dashboard
     }
     FrameworkElement? accountToolsHost;
     Border? accountSelector;
+    TextBlock? accountScopeTitle;
     FrameworkElement? accountScopeTools, accountReturnTools;
-    bool accountsDark;
+    bool accountsDark, accountsHistoryOnly;
     Button? accountExport;
     static string[] scopes => English ? new[] { "Latest", "Today", "7 days", "30 days" } :
         new[] { "最近一轮", "今天", "近 7 天", "近 30 天" };
     bool accountsEnglish;
     void AccountTools()
     {
-        if (accountToolsHost == null || accountsDark != Dark || accountsEnglish != English || !ReferenceEquals(container.Child, accountToolsHost))
+        if (accountToolsHost == null || accountsDark != Dark || accountsEnglish != English ||
+            accountsHistoryOnly != HistoryOnly || !ReferenceEquals(container.Child, accountToolsHost))
         {
             accountsDark = Dark;
             accountsEnglish = English;
+            accountsHistoryOnly = HistoryOnly;
             accountSelector = Switcher(scopes, accountScope, i =>
             {
                 if (i == accountScope)
@@ -132,14 +138,22 @@ public partial class Dashboard
                 accountScope = i;
                 Render(false);
             });
-            accountScopeTools = Row(Txt(T("用量范围", "Range"), 12.5, Sub, true), Pad(accountSelector, 10));
+            accountScopeTitle = Txt("", 12.5, Sub, true);
+            accountScopeTitle.MaxWidth = 132;
+            accountScopeTools = Row(accountScopeTitle, Pad(accountSelector, 10));
             accountReturnTools = Row(ActionButton(T("返回账号", "Accounts"), ExitPendingList, "back"), Pad(Txt(T("仅显示尚未关联账号的历史周期", "Unassigned cycles only"), 12.5, Sub), 12));
             var left = new Grid();
             left.Children.Add(accountScopeTools);
             left.Children.Add(accountReturnTools);
             accountExport = Tip(ActionButton(T("导出明细", "Export"), Export, "save", true), T("只导出所选账号和时段的匿名请求   Ctrl+E", "Export anonymous requests for this account and range   Ctrl+E"));
-            accountToolsHost = Pad(Col("* a", Pad(FitMetric(left), 0, 0, 10), Row(ActionButton(T("同步当前账号", "Sync current"), Manual, "refresh"), Pad(accountExport, 10))), 22, 13, 22, 13);
+            var refresh = Tip(ActionButton(HistoryOnly ? T("扫描本机记录", "Scan local logs") :
+                T("同步当前账号", "Sync current"), Manual, "refresh"), RefreshText);
+            accountToolsHost = Pad(Col("* a", Pad(FitMetric(left), 0, 0, 10), Row(refresh, Pad(accountExport, 10))), 22, 13, 22, 13);
         }
+        var selected = accountFocus is int id ? accounts.Find(id) : null;
+        accountScopeTitle!.Text = selected?.Name ?? T("用量范围", "Range");
+        accountScopeTitle.Foreground = B(selected == null ? Sub : Purple);
+        accountScopeTitle.ToolTip = selected == null ? null : T($"所选账号 · {selected.Name}", $"Selected account · {selected.Name}");
         accountScopeTools!.Visibility = pendingOnly ? Visibility.Collapsed : Visibility.Visible;
         accountReturnTools!.Visibility = pendingOnly ? Visibility.Visible : Visibility.Collapsed;
         accountExport!.Visibility = accountFocus.HasValue ? Visibility.Visible : Visibility.Collapsed;
@@ -175,13 +189,34 @@ public partial class Dashboard
             : AccountRows(accounts.Periods(windows, now).Where(p => p.Owner?.Id == accountId), 1, now);
         return Totals.Sum(rows, tariff, now, 0);
     }
-    bool IsActiveAccount(AccountPeriod p) => p.Owner != null && p.Owner.Id == accountId && SameView(p.Window, Active());
     TextBlock AccountNote(string text, string? color = null)
     {
         var note = Txt(text, 12.5, color ?? Sub);
         note.TextWrapping = TextWrapping.Wrap;
         note.LineHeight = Math.Max(20, Math.Ceiling(18 * FontScale));
         return note;
+    }
+    FrameworkElement AccountBalance(ResourceSlot slot)
+    {
+        var expired = slot.IsExpired;
+        FrameworkElement Reading(Limit q, bool primary)
+        {
+            string color = expired ? Sub : q.Left <= 15 ? Warm : Teal;
+            string title = MonitorRules.WindowLabel(q) + (expired ? T("末次剩余", " · Last") : T("剩余", ""));
+            var amount = Row(Txt(title, 12, Sub), Pad(Txt(QuotaPercent(q.Left), primary ? 19 : 15, color, true), 7));
+            if (English)
+                amount.Children.Add(Pad(Txt("left", 12, Sub), 4));
+            var reset = Txt((expired ? T("原定 ", "Due ") : T("重置 ", "Reset ")) + DateLabel(q.Reset), 11.5, Sub);
+            var head = Col("1.08* 1*", Pad(FitMetric(amount), 0, 0, 8), End(FitMetric(reset)));
+            var bar = Bar(q.Left / 100, expired ? Dim : q.Left <= 15 ? Gold : Sea, primary ? 5 : 3);
+            return Tip(Stack(head, Pad(bar, 0, 4)), AccountWindowHint(slot, q));
+        }
+        var cell = Stack(Reading(slot.Effective, true));
+        if (slot.Other != null)
+            cell.Children.Add(Pad(Reading(slot.Other, false), 0, 9));
+        else
+            cell.Children.Add(Pad(Txt(T($"已用 {QuotaPercent(slot.Effective.Used)}", $"{QuotaPercent(slot.Effective.Used)} used"), 12, Sub), 0, 8));
+        return Mid(cell);
     }
     FrameworkElement AccountCard(ResourceSlot slot, List<AccountPeriod> list, bool detail)
     {
@@ -191,9 +226,11 @@ public partial class Dashboard
         bool here = slot.IsCurrent, expired = slot.IsExpired;
         var owner = Tip(Txt(person.Name, 16, Ink, true), person.Name);
         owner.MaxWidth = 170;
-        var state = here ? T("当前登录", "Signed in") : expired ? T("已到期 " + ResourceAge(Now - q.Reset, true), Now - q.Reset < 60 ? "Just expired" : "Expired " + AccountAgeLabel(Now - q.Reset)) : last.Automatic ? T("上次快照", "Snapshot") : T("手动归属", "Manual");
-        var accent = here ? Purple : Teal;
-        var badge = Box(Txt(person.Id.ToString("00"), person.Id < 100 ? 13 : 10, accent, true), here ? Tint : Aqua, 9, 0);
+        var state = here ? T("当前登录", "Signed in") : slot.SignedIn ? T("当前账号 · 离线快照", "Current · Offline") :
+            expired ? T("已到期 " + ResourceAge(Now - q.Reset, true), Now - q.Reset < 60 ? "Just expired" : "Expired " + AccountAgeLabel(Now - q.Reset)) :
+            last.Automatic ? T("上次快照", "Snapshot") : T("手动归属", "Manual");
+        var accent = slot.SignedIn ? Purple : Teal;
+        var badge = Box(Txt(person.Id.ToString("00"), person.Id < 100 ? 13 : 10, accent, true), slot.SignedIn ? Tint : Aqua, 9, 0);
         badge.Width = 34;
         badge.Height = 34;
         ((TextBlock)badge.Child).TextAlignment = TextAlignment.Center;
@@ -212,11 +249,7 @@ public partial class Dashboard
             stats = sum;
             accountExport!.IsEnabled = exportList.Count > 0;
         }
-        string quotaColor = expired ? Sub : q.Left <= 15 ? Warm : Teal;
-        var left = Row(Txt(expired ? T("末次剩余", "Last balance") : T("剩余额度", "Remaining"), 12.5, Sub), Pad(Txt($"{q.Left:0.#}%", 21, quotaColor, true), 9));
-        var bar = Bar(q.Left / 100, expired ? Dim : q.Left <= 15 ? Gold : Sea, 6);
-        var quota = Col("* a", Pad(FitMetric(left), 0, 0, 7), End(Txt(T($"已用 {q.Used:0.#}%", $"{q.Used:0.#}% used"), 12, Sub)));
-        var quotaCell = Stack(quota, Pad(bar, 0, 8), Pad(Txt((expired ? T("原定重置  ", "Scheduled  ") : T("预计重置  ", "Resets  ")) + DateLabel(q.Reset), 12, Sub), 0, 9));
+        var quotaCell = AccountBalance(slot);
         var shown = chosen.Count == 0 || !chosen.All(x => x.Conflict);
         FrameworkElement Value(string title, string value, string sub, string hint)
         {
@@ -228,24 +261,27 @@ public partial class Dashboard
                 HorizontalAlignment = HorizontalAlignment.Left,
                 StretchDirection = StretchDirection.DownOnly
             };
-            return Tip(Stack(Txt(title, 12.5, Sub), Pad(fit, 0, 1), Pad(Txt(sub, 12, Sub), 0, 4)), hint);
+            return Tip(Mid(Stack(FitMetric(Txt(title, 12.5, Sub)), Pad(fit, 0, 1), Pad(FitMetric(Txt(sub, 12, Sub)), 0, 4))), hint);
         }
-        var token = Value(T(scopes[accountScope] + " Token", "Tokens · " + scopes[accountScope]), shown ? Num(sum.All) : "—", shown ? N(sum.Calls) + T(" 次请求", sum.Calls == 1 ? " request" : " requests") : T("周期归属冲突", "Cycle conflict"),
+        string usageScope = accountScope == 0 ? MonitorRules.WindowLabel(q) : scopes[accountScope];
+        var token = Value(T(usageScope + " · Token", "Tokens · " + usageScope), shown ? Num(sum.All) : "—", shown ? N(sum.Calls) + T(" 次请求", sum.Calls == 1 ? " request" : " requests") : T("周期归属冲突", "Cycle conflict"),
             T($"总计 {N(sum.All)} Token\n净用量 {N(sum.Net)} · 缓存命中 {Pct(sum.Hit)}", $"{N(sum.All)} total tokens\n{N(sum.Net)} net · Cache hit {Pct(sum.Hit)}"));
-        var cost = Value(T("API 等值", "Est. USD"), shown ? Cash(sum) : "—", shown ? Converted(sum) : T("暂不计入", "Excluded"), T("按本机记录和价格表估算", "Based on local activity and the rate card"));
-        var metrics = Col("1.38* 1 1* .96*", Pad(quotaCell, 0, 0, 23), new Border { Background = B(Line) }, Pad(token, 24), Pad(cost, 12));
+        var cost = Value(T(usageScope + " · API 等值", "Est. USD · " + usageScope), shown ? Cash(sum) : "—", shown ? Converted(sum) : T("暂不计入", "Excluded"), T("按本机记录和价格表估算", "Based on local activity and the rate card"));
+        var metrics = Col("1.68* 1 1* .96*", Pad(quotaCell, 0, 0, 21), new Border { Background = B(Line) }, Pad(token, 21), Pad(cost, 12));
         var summary = Stack(Col("* a", FitMetric(title), right), Pad(metrics, 0, 15, 0, 14), Divider());
-        string label = expired ? T("已到期，等待同步", "Expired, awaiting sync") : slot.Conflict ? T("周期冲突，未计入余量", "Cycle conflict, excluded") :
-            slot.TokensLeft == null && slot.ValueLeft == null ? T("样本不足，暂不估算", "More data needed") :
-            T("预计余量  ", "Est. left  ") + (slot.TokensLeft is long tokens ? Num(tokens) + T(" Token", " tokens") : T("Token 暂缺", "Tokens unavailable")) +
+        string label = expired ? T("已到期，未计入余量", "Expired, excluded") : slot.Conflict ? T("周期冲突，未计入余量", "Cycle conflict, excluded") :
+            slot.Blocked ? OtherQuotaLabel(slot.Effective) + (here ? T(" · 当前受限", " · Blocked") : T(" · 快照受限", " · Blocked at last sync")) :
+            slot.TokensLeft == null && slot.ValueLeft == null ? MonitorRules.WindowLabel(slot.Effective) + T("样本不足，暂不估算", " · More data needed") :
+            T("预计可用  ", "Est. available  ") + (slot.TokensLeft is long tokens ? Num(tokens) + T(" Token", " tokens") : T("Token 暂缺", "Tokens unavailable")) +
                 " · " + (slot.ValueLeft is decimal usd ? USD(usd) : T("等值暂缺", "Value unavailable"));
         var stamp = AccountTimestamp(slot);
-        string note = T($"最近额度记录 {When(q.Stamp)}，近 30 天有 {list.Count} 个周期。\n", $"Last quota reading {When(q.Stamp)}. Cycles in 30 days: {list.Count}.\n") +
+        string note = AccountWindowHint(slot, slot.Effective) + "\n" +
+            T($"近 30 天有 {list.Count} 个周期。", $"Cycles in 30 days: {list.Count}. ") +
             (last.Automatic ? T("已通过客户端登录信息确认。", "Confirmed by sign-in.") : T("该记录由本机用户手动关联。", "Assigned manually.")) +
             (here ? "" : T("其余设备的使用可能尚未同步。", " Other devices may have newer activity."));
         var meta = Tip(Col("12 *", Dot(here ? Sea : expired ? Gold : Dim, 6), FitMetric(Txt(stamp, 12, Sub))), note);
-        summary.Children.Add(Pad(Col("* a", Pad(meta, 0, 0, 10), Tip(End(Txt(label, 12, Sub)),
-            T("依据最近一轮的记录估算可用 Token 和 API 等值，未计入无法归属的请求。", "Estimates use the latest cycle and exclude unassigned requests."))), 0, 9));
+        summary.Children.Add(Pad(Col("* a", Pad(meta, 0, 0, 10),
+            Tip(End(Txt(label, 12, slot.Blocked || slot.Conflict ? Warm : Sub, slot.Blocked)), ResourceHelp)), 0, 9));
         if (slot.Conflict || chosen.Any(p => p.Conflict))
             summary.Children.Add(Pad(AccountNote(T("同一重置周期对应多个账号。仅展示各自同步的额度，无法区分的本机用量已排除。", "Multiple accounts share a reset time. Each balance is shown separately. Ambiguous requests are excluded."), Warm), 0, 9));
         if (detail && shown)
@@ -255,7 +291,7 @@ public partial class Dashboard
             summary.Children.Add(Pad(Box(metrics2, Light, 7, 10), 0, 11));
         }
         var shell = PanelCard(summary, 15);
-        if (here)
+        if (slot.SignedIn)
             shell.BorderBrush = B(UiStyle.Hex(UiStyle.Mix(UiStyle.Decode(Card), UiStyle.Decode(Purple), Dark ? .52 : .34)));
         return shell;
     }
@@ -295,12 +331,12 @@ public partial class Dashboard
             var q = p.Window;
             var t = Totals.Sum(AccountRows(new[] { p }, 0), tariff, Now, 0);
             bool canOpen = !p.Conflict && (t.Calls > 0 || SameView(q, Active()));
-            string usageCaption = q.Reset <= Now ? T("已到期", "Expired") : T($"余 {q.Left:0.#}%", $"{q.Left:0.#}% left");
-            var spent = Mid(Stack(End(Txt($"{q.Used:0.#}%", 12.5, q.Used >= 90 ? Warm : Ink, true)), End(Txt(usageCaption, 11.5, Sub))));
+            string usageCaption = q.Reset <= Now ? T("已到期", "Expired") : T($"余 {QuotaPercent(q.Left)}", $"{QuotaPercent(q.Left)} left");
+            var spent = Mid(Stack(End(Txt(QuotaPercent(q.Used), 12.5, q.Used >= 90 ? Warm : Ink, true)), End(FitMetric(Txt(usageCaption, 11.5, Sub)))));
             string color = canOpen ? Purple : Sub;
             FrameworkElement Cell(string label, string tone, bool bold = false) => FitMetric(Txt(label, 12.5, tone, bold));
             var cells = Col(".92* 1.2* 1.23* .93* 1.02* 1.14*",
-                Cell(PlanLabel(q.Plan), color, true), Cell(DateLabel(q.Reset), Ink), Cell(DateLabel(q.Stamp), Sub),
+                Mid(Stack(Cell(PlanLabel(q.Plan), color, true), Cell(MiniLimits.Scope(q), Sub))), Cell(DateLabel(q.Reset), Ink), Cell(DateLabel(q.Stamp), Sub),
                 spent, End(Cell(p.Conflict ? "—" : Num(t.All), Ink, true)), End(Cell(p.Conflict ? "—" : Cash(t), Ink, true)));
             var open = FullRow(cells, () => OpenAccountPeriod(q), canOpen ? T("打开该周期的用量概览", "View usage for this cycle") : T("该周期暂无可区分的本机请求", "No attributable requests for this cycle"), 50);
             open.Padding = Sp(6, 0, 6);
@@ -322,7 +358,10 @@ public partial class Dashboard
         var groups = periods.Where(p => p.Owner != null).ToLookup(p => p.Owner!.Id);
         var root = Stack();
         if (accountFocus.HasValue && !groups.Contains(accountFocus.Value))
+        {
             accountFocus = null;
+            AccountTools();
+        }
         var detail = accountFocus != null;
         if (pendingOnly && (pending.Count == 0 || detail))
         {
@@ -333,17 +372,20 @@ public partial class Dashboard
             accountExport!.Visibility = Visibility.Collapsed;
         if (accounts.SaveFailed)
             root.Children.Add(Pad(AccountNote(T("本地账号文件无法读写，本次更改可能无法保存。", "Cannot access the local account file. Changes may be lost."), Warm), 0, 0, 0, 9));
+        if (CheckingIdentity)
+            root.Children.Add(Pad(AccountNote(T("登录身份待确认，仅显示已保存的账号记录。", "Verifying sign-in. Only saved account records are shown."), Warm), 0, 0, 0, 9));
         if (!pendingOnly)
         {
             var slots = BuildResourceSlots(periods);
             if (!detail && slots.Count == 0)
-                root.Children.Add(Pad(Empty(T("暂无已确认账号。请登录 Codex 后同步，或指定历史周期的归属。", "No linked accounts. Sign in to Codex and sync, or assign a past cycle.")), 0, 0, 0, 12));
+                root.Children.Add(Pad(Empty(HistoryOnly ? T("暂无已关联账号。扫描本机记录后，可为历史周期指定归属。", "No linked accounts. Scan local logs, then assign a past cycle.") :
+                    T("暂无已确认账号。请登录 Codex 后同步，或指定历史周期的归属。", "No linked accounts. Sign in to Codex and sync, or assign a past cycle.")), 0, 0, 0, 12));
             if (!detail && slots.Count > 0)
             {
                 root.Children.Add(Pad(ResourcesBanner(slots), 0, 0, 0, 11));
                 root.Children.Add(Pad(AccountListControls(slots.Count, pending.Count), 1, 0, 1, 10));
                 if (resourceSort == 0)
-                    slots = slots.OrderByDescending(p => p.IsCurrent).ThenByDescending(p => p.Period.Window.Stamp).ToList();
+                    slots = slots.OrderByDescending(p => p.SignedIn).ThenByDescending(p => p.Period.Window.Stamp).ToList();
             }
             foreach (var slot in slots.Where(s => !detail || s.Person.Id == accountFocus))
             {
@@ -356,9 +398,11 @@ public partial class Dashboard
         if (!detail && pending.Count > 0)
             root.Children.Add(Pad(AccountPeriods(pending, true), 0, 0, 0, 12));
         if (detail)
-            root.Children.Insert(0, Pad(AccountNote(T("所选时段适用于上方汇总和匿名导出。下表按近 30 天有记录的周期列出，点击行查看概览。", "The selected range applies to totals and exports. Select a recorded cycle from the last 30 days for details.")), 2, 0, 2, 12));
+            root.Children.Insert(0, Pad(AccountNote(T("时段筛选仅影响本机用量和导出。各项额度独立重置，任一耗尽即受限。", "The range filters local usage and exports only. Each limit resets separately.")), 2, 0, 2, 12));
+        else if (!pendingOnly && HistoryOnly)
+            root.Children.Add(Pad(AccountNote(T("当前仅查看本机历史。扫描不会查询 Codex 账号，余量仅依据已保存的记录估算。", "Local history only. Scanning does not query Codex. Estimates use saved records.")), 2, 0, 2, 8));
         else if (!pendingOnly)
-            root.Children.Add(Pad(AccountNote(T("时段只影响本机用量。余量按各账号最近一轮的记录估算，切换 Codex 登录账号后可更新快照。", "The range applies to local usage. Estimates use each account’s latest cycle. Sign in to that account in Codex to refresh its snapshot.")), 2, 0, 2, 8));
+            root.Children.Add(Pad(AccountNote(T("时段只影响本机用量。可用量按每个账号剩余比例最低的窗口估算，任何一个窗口耗尽时计为 0。切换登录账号后可更新快照。", "The range applies to local usage. Each account counts once at its lowest remaining quota. An exhausted window contributes zero. Sign in to refresh saved readings.")), 2, 0, 2, 8));
         return root;
     }
 }

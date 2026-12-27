@@ -44,15 +44,15 @@ Keep per-request data separate from the account's shared quota. Check duplicated
 
 ## Packages and checks
 
-Use Git with a clean checkout at the local tag matching the project version. For this candidate `-Tag` defaults to `v3.3.0`. A source ZIP has no Git history and supports the build and test commands above.
+Use Git with a clean checkout at the local tag matching the project version. For this candidate `-Tag` defaults to `v3.3.1`. A source ZIP has no Git history and supports the build and test commands above.
 
 ```powershell
-pwsh -NoProfile -File ./scripts/package.ps1 -Tag v3.3.0
+pwsh -NoProfile -File ./scripts/package.ps1 -Tag v3.3.1
 ```
 
 The script exports the tagged commit, compares the source ZIP inventory with the tag, and builds and tests the extracted source. It checks the SDK, version and MSBuild `Compile` inputs against the source manifest. [The isolation test](scripts/test-release-inputs.ps1) exercises ignored backup and extra source files in a temporary fixture. Keep private data out of source folders even when Git ignores it.
 
-Look under `artifacts/release/` for `CodexUsageMonitor-3.3.0-source.zip`, the `win-x64-portable` and `win-x64-lite` ZIPs and a three-entry `SHA256SUMS`. Both Windows packages are extracted, checked against their bundles and tested. The portable archive includes runtime notices.
+After packaging, look under `artifacts/release/` for `CodexUsageMonitor-3.3.1-source.zip`, the `win-x64-portable` and `win-x64-lite` ZIPs and a three-entry `SHA256SUMS`. The script extracts both Windows packages, checks their contents and runs tests. The portable archive includes runtime notices.
 
 [CI](.github/workflows/ci.yml) covers pull requests, main pushes and manual dispatch. [Package checks](.github/workflows/release.yml) require a matching version tag, including on manual dispatch. They verify three hashes and rebuild from the source ZIP with cached dependencies. They retain workflow artifacts without publishing a release.
 
@@ -67,4 +67,4 @@ Look under `artifacts/release/` for `CodexUsageMonitor-3.3.0-source.zip`, the `w
 
 在 Windows x64 安装 PowerShell 7 和 .NET SDK 8.0.424。源码 ZIP 解压后可执行上方检查、构建和测试命令。依赖已缓存时，构建、测试与打包脚本可加 `-Offline`。离线仍锁定依赖，跳过 NuGet 安全公告检查。
 
-打包需要干净的 Git 工作树，当前提交须与本地 `v3.3.0` 标签一致。两个 Windows 包从核对过的源码 ZIP 构建。脚本只在本地生成三个 ZIP 与 `SHA256SUMS`。回归测试只用合成数据，真实对账命令和输出不得进入自动化或提交记录。
+打包需要干净的 Git 工作树，当前提交须与本地 `v3.3.1` 标签一致。两个 Windows 包从核对过的源码 ZIP 构建。脚本只在本地生成三个 ZIP 与 `SHA256SUMS`。回归测试只用合成数据，真实对账命令和输出不得进入自动化或提交记录。
