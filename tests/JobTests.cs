@@ -6,10 +6,10 @@ using System.Text.Json;
 
 namespace UsageDesk;
 
-// In-memory fixtures only. Never open or save the user's preferences.
+// Synthetic clocks, owners and logs. Never open or save the user's preferences.
 internal static class JobTests
 {
-    public static void Run()
+    public static void Run(string? temp = null)
     {
         static void Check(bool ok, string message)
         {
@@ -23,7 +23,8 @@ internal static class JobTests
         Check(prefs.Dark && prefs.Jobs.Count == 0 && old.Running && old.Account == 0 && string.IsNullOrEmpty(old.Id),
               "old Spot survives missing history and identity fields");
         var q = new Limit(reset, 10080, 70, "pro", start);
-        Check(old.OwnedBy(7, q, false) && !old.OwnedBy(7, q, true), "legacy account and ambiguous period");
+        Check(!old.OwnedBy(7, q, false) && !old.OwnedBy(0, q, false) && !old.OwnedBy(7, q, true),
+            "a legacy timer cannot inherit a new owner from its reset");
         var running = old with
         {
             Account = 7,
@@ -160,5 +161,150 @@ internal static class JobTests
         Check(Dashboard.PriceShare(priced, all) == "100.0%*" &&
             Dashboard.PriceShare(new Totals { Calls = 1, Unpriced = 1 }, all) == "—", "cost share uses known prices only");
         Check(Dashboard.CsvAmount(.00000012345678m) == "0.00000012345678", "CSV preserves fractional charges");
+        if (temp != null)
+            Dashboard.VerifyJobHistory(Path.Combine(temp, "jobs"), Check);
+    }
+}
+
+public partial class Dashboard
+{
+    internal static void VerifyJobHistory(string root, Action<bool, string> check)
+    {
+        var now = Now;
+        var window = new Limit(now + 3600, 10080, 30, "pro", now - 90000);
+        var file = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "sessions")).FullName, "pending.jsonl");
+        var cache = Path.Combine(root, "cache");
+        long[] delays = { 599, 601, 86400 };
+        void Write(bool marked, bool withdraw = false)
+        {
+            var lines = new List<string>();
+            foreach (var delay in delays.Reverse())
+            {
+                if (withdraw && delay == 601)
+                    continue;
+                var timestamp = DateTimeOffset.FromUnixTimeSeconds(now - delay - 1);
+                lines.Add(JsonSerializer.Serialize(new
+                {
+                    timestamp,
+                    type = "token_usage_record",
+                    payload = new
+                    {
+                        model = "gpt-6.3-astra",
+                        response_id = $"response-{delay}",
+                        usage = new
+                        {
+                            input_tokens = 100000,
+                            output_tokens = 10,
+                            total_tokens = 100010
+                        }
+                    }
+                }));
+                if (marked)
+                    lines.Add(JsonSerializer.Serialize(new
+                    {
+                        timestamp,
+                        type = "event_msg",
+                        payload = new
+                        {
+                            type = "token_count",
+                            rate_limits = new
+                            {
+                                limit_id = "codex",
+                                plan_type = "pro",
+                                primary = new
+                                {
+                                    window_minutes = 10080,
+                                    resets_at = window.Reset,
+                                    used_percent = 30
+                                }
+                            }
+                        }
+                    }));
+            }
+            File.WriteAllLines(file, lines);
+        }
+        Dashboard Create(Journal journal)
+        {
+            var app = new Dashboard(root) { book = journal, ready = true, live = window };
+            app.accountId = app.accounts.Observe("owner", window);
+            app.accounts.BindWindows(journal.Windows(now), null, now);
+            return app;
+        }
+        Write(false);
+        string json;
+        using (var initial = new Journal(root, cache))
+        {
+            initial.Scan(now);
+            var app = Create(initial);
+            foreach (var delay in delays)
+            {
+                var meter = new Measurement(now - delay - 2, 0, window.Plan, window.Reset, window.Minutes, app.accountId, $"job-{delay}");
+                app.EndJob(meter, now - delay - 1, "已停止");
+            }
+            app.SyncJobs();
+            check(initial.CountUnknown(now - 90000, now) == 3 && app.prefs.Jobs.Count == 3 &&
+                app.prefs.Jobs.All(j => j.Incomplete && app.JobBlocked(j)), "pending markers cannot complete tasks");
+            json = JsonSerializer.Serialize(app.prefs.Jobs);
+        }
+        Write(true);
+        using var journal = new Journal(root, cache);
+        journal.Scan(now);
+        var resumed = Create(journal);
+        resumed.prefs.Jobs = JsonSerializer.Deserialize<List<JobResult>>(json)!;
+        resumed.SyncJobs();
+        check(resumed.prefs.Jobs.All(j => !resumed.JobBlocked(j) && !j.Incomplete && j.Values.Calls == 1 &&
+            j.Values.Cash > 0 && j.Original?.Calls == 0), "reconcile 599s, 601s and next-day requests after restart");
+        JobResult Target() => resumed.prefs.Jobs.Single(j => j.Meter.Id == "job-601");
+        var job = Target();
+        var context = resumed.JobExportContext();
+        var rows = resumed.JobEntries(job.Meter, now);
+        bool Allowed() => resumed.CheckJobExport(job, context, rows, out _);
+        check(Allowed(), "unchanged task can be exported");
+        resumed.accountId++;
+        check(!Allowed(), "account switch invalidates save");
+        resumed.accountId--;
+        check(!resumed.CheckJobExport(job, context, new() { rows.Single() with { Id = "other" } }, out _),
+            "same totals but different request identity must cancel export");
+        resumed.fetchFailed = true;
+        resumed.SyncJobs();
+        check(!Allowed() && Target().Incomplete && Target().Values == job.Values, "failed scan preserves saved totals");
+        resumed.fetchFailed = false;
+        var card = resumed.tariff;
+        resumed.tariff = card with
+        {
+            Models = new()
+        };
+        resumed.SyncJobs();
+        check(!Allowed() && Target().Incomplete && Target().Values == job.Values && Target().Candidate?.Unpriced == 1,
+            "rate changes never reprice archived usage silently");
+        resumed.tariff = card;
+        Write(true, true);
+        journal.Scan(now);
+        resumed.SyncJobs();
+        check(!Allowed() && !Target().Incomplete && Target().Values.Calls == 0 && Target().Previous == job.Values &&
+            resumed.prefs.Jobs.Sum(j => j.Values.Calls) == 2, "withdraw a request without losing other tasks");
+        Write(true);
+        journal.Scan(now);
+        resumed.SyncJobs();
+        check(Target().Values == job.Values && !resumed.JobBlocked(Target()), "reappearing request restores the saved task");
+        check(resumed.JobConflict(job.Meter with
+        {
+            Account = 0
+        }) && resumed.JobConflict(job.Meter with
+        {
+            Account = 999
+        }) &&
+            resumed.JobConflict(job.Meter, now + Journal.HistorySeconds), "unknown owner, missing link and expired history");
+        var drift = job.Meter with
+        {
+            Reset = window.Reset - 20
+        };
+        resumed.accounts.Observe("second", window with
+        {
+            Reset = window.Reset + 30
+        });
+        var ambiguous = resumed.JobSnapshot(drift, "已停止", now);
+        check(resumed.accounts.Conflict(drift.Window) && resumed.JobConflict(drift) && ambiguous.Incomplete &&
+            ambiguous.Values.Calls == 0 && !Allowed(), "overlap through a shared anchor invalidates the task and export");
     }
 }

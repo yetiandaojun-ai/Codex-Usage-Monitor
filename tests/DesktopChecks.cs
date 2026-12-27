@@ -126,7 +126,7 @@ public partial class Dashboard
         prefs.Spot = null;
         OpenMeasurement();
         Check(period == Measuring && exportList.Count == 0, "new counter starts empty");
-        prefs.Spot = new Measurement(sample.Time, 0, q.Plan, q.Reset, q.Minutes);
+        prefs.Spot = new Measurement(sample.Time, 0, q.Plan, q.Reset, q.Minutes, accountId);
         Render(true);
         StopMeasurement();
         var end = prefs.Spot!.End;

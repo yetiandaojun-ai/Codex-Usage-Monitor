@@ -1,9 +1,49 @@
 #Requires -Version 7.0
-# Publish two single-file builds locally. This script never creates a GitHub release.
+# Local only. Compile the exact source ZIP exported from the verified release tag.
 [CmdletBinding()]
-param()
+param([string] $Tag, [switch] $Offline)
 
 . "$PSScriptRoot/common.ps1"
+
+function Invoke-ReleaseGit {
+    param([string[]] $Arguments)
+    & git -C $repo -c core.quotepath=false @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "git $($Arguments[0]) failed." }
+}
+
+if (!(Test-Path -LiteralPath (Join-Path $repo '.git'))) {
+    throw 'Packaging requires a tagged Git checkout. Use scripts/build.ps1 to build a source ZIP.'
+}
+$version = Get-MonitorVersion
+if (!$Tag) { $Tag = "v$version" }
+if ($Tag -cne "v$version") { throw 'Release tag must match the project version.' }
+if (Invoke-ReleaseGit @('status','--porcelain=v1','--untracked-files=all')) {
+    throw 'Packaging requires a clean checkout, including the index and untracked files.'
+}
+$commit = Invoke-ReleaseGit @('rev-parse','--verify',"refs/tags/$Tag^{commit}")
+if ($commit -cne (Invoke-ReleaseGit @('rev-parse','--verify','HEAD'))) {
+    throw 'HEAD must be the release tag commit.'
+}
+$inventory = @(Invoke-ReleaseGit @('ls-tree','-r','--name-only',$commit))
+$work = New-MonitorRun 'publish'
+$release = Join-Path $artifacts 'release'
+$sourceName = "$appName-$version-source.zip"
+$sourceZip = Join-Path $work $sourceName
+$source = Join-Path $work 'source'
+Invoke-ReleaseGit @('archive','--format=zip',"--output=$sourceZip",$commit)
+[IO.Compression.ZipFile]::ExtractToDirectory($sourceZip, $source)
+$extractedFiles = @(Get-ChildItem -LiteralPath $source -Force -Recurse -File | ForEach-Object {
+    [IO.Path]::GetRelativePath($source, $_.FullName).Replace('\','/')
+})
+if (Compare-Object $inventory $extractedFiles -CaseSensitive) { throw 'Source ZIP differs from the tagged file list.' }
+Write-Host "Exported $Tag ($commit) to $sourceZip"
+
+# Switch the project, working directory and helpers to the extracted source.
+# No compiler call below uses the developer checkout, including ignored files.
+. "$source/scripts/common.ps1"
+if ((Get-MonitorVersion) -cne $version) { throw 'Archived version mismatch.' }
+& "$source/scripts/check-source.ps1"
+& "$source/scripts/test.ps1" -Offline:$Offline
 
 function Copy-RuntimeNotices {
     param([Parameter(Mandatory)][string] $Destination)
@@ -40,27 +80,23 @@ function Copy-RuntimeNotices {
     }
 }
 
-$projectXml = [xml](Get-Content -LiteralPath $project -Raw -Encoding utf8)
-$version = $projectXml.SelectSingleNode('/Project/PropertyGroup/Version').InnerText
-if ($version -notmatch '^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$') { throw 'Expected an explicit release version in the project.' }
-
-$work = New-MonitorRun 'publish'
-$release = Join-Path $artifacts 'release'
-$null = [IO.Directory]::CreateDirectory($release)
 $docs = @('LICENSE', 'THIRD-PARTY-NOTICES.txt', 'QUICKSTART.md', 'docs/installation.md', 'docs/privacy.md')
 foreach ($file in $docs) {
     if (-not [IO.File]::Exists((Join-Path $repo $file))) { throw "Missing package document: $file" }
 }
 
-$checksums = foreach ($flavor in @('portable', 'lite')) {
+$packages = foreach ($flavor in @('portable', 'lite')) {
     $selfContained = ($flavor -eq 'portable').ToString().ToLowerInvariant()
     $properties = @("-p:SelfContained=$selfContained", '-p:PublishSingleFile=true', '-p:DebugSymbols=false', '-p:DebugType=none')
     if ($flavor -eq 'portable') { $properties += '-p:IncludeNativeLibrariesForSelfExtract=true' }
     $published = Join-Path $work $flavor 'bin'
     $bundle = Join-Path $work $flavor 'bundle'
 
-    Restore-Monitor -Properties $properties | Out-Host
-    Invoke-MonitorDotNet (@('publish', $project, '--no-restore', '--configuration', 'Release', '--runtime', $rid, '--output', $published) + $properties) | Out-Host
+    Restore-Monitor -Properties $properties -Offline:$Offline | Out-Host
+    $result = Join-Path $work "$flavor.json"
+    Invoke-MonitorDotNet (@('publish', $project, '--no-restore', '--configuration', 'Release', '--runtime', $rid, '--output', $published) +
+        $properties + (Get-MonitorCompileArguments $result)) | Out-Host
+    Assert-MonitorCompile -Files $inventory -Result $result
 
     # Construct a new distribution from allowlisted files only. Reject any unbundled runtime files.
     $leftovers = @(Get-ChildItem -LiteralPath $published -Recurse -File -Force | Where-Object {
@@ -81,21 +117,24 @@ $checksums = foreach ($flavor in @('portable', 'lite')) {
     [IO.Compression.ZipFile]::CreateFromDirectory($bundle, $archive, [IO.Compression.CompressionLevel]::Optimal, $false)
     $extracted = Join-Path $work $flavor 'extracted'
     [IO.Compression.ZipFile]::ExtractToDirectory($archive, $extracted)
-    foreach ($source in Get-ChildItem -LiteralPath $bundle -Recurse -File) {
-        $relative = [IO.Path]::GetRelativePath($bundle, $source.FullName)
+    foreach ($original in Get-ChildItem -LiteralPath $bundle -Recurse -File) {
+        $relative = [IO.Path]::GetRelativePath($bundle, $original.FullName)
         $copy = Join-Path $extracted $relative
-        if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash) {
+        if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $original.FullName).Hash) {
             throw "Archive verification failed: $relative"
         }
     }
     Invoke-MonitorTest -Exe (Join-Path $extracted "$appName.exe") -OutputDirectory (Join-Path $work $flavor 'test') | Out-Host
-    "$((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant())  $name"
+    $name
 }
 
-# Keep the previous release intact if either publish, extraction or smoke test failed.
-foreach ($flavor in @('portable', 'lite')) {
-    $name = "$appName-$version-$rid-$flavor.zip"
+# Keep previous assets intact until all source and binary checks have passed.
+$null = [IO.Directory]::CreateDirectory($release)
+$hashes = foreach ($name in @($sourceName) + $packages) {
+    $hash = (Get-FileHash -LiteralPath (Join-Path $work $name) -Algorithm SHA256).Hash.ToLowerInvariant()
     Copy-Item -LiteralPath (Join-Path $work $name) -Destination $release -Force
+    if ((Get-FileHash -LiteralPath (Join-Path $release $name)).Hash -ne $hash) { throw "Copy failed: $name" }
+    "$hash  $name"
 }
-[IO.File]::WriteAllText((Join-Path $release 'SHA256SUMS'), ($checksums -join [char]10) + [char]10, [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText((Join-Path $release 'SHA256SUMS'), ($hashes -join [char]10) + [char]10, [Text.UTF8Encoding]::new($false))
 Write-Host "Verified release assets in $release"

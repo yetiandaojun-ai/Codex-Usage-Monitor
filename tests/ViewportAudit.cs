@@ -29,10 +29,17 @@ public partial class Dashboard
                     new Typeface(t.FontFamily, t.FontStyle, t.FontWeight, t.FontStretch), t.FontSize, Brushes.Black, VisualTreeHelper.GetDpi(t).PixelsPerDip);
                 if (bounds.Left < -2 || bounds.Right > Frame.ActualWidth + 2)
                     issues.Add($"{test} outside {bounds.Left:F1}/{bounds.Right:F1} {t.Text}");
-                if (t.ActualWidth + 3 < text.Width && t.ActualWidth < text.Width * .96)
-                    issues.Add($"{test} short {t.ActualWidth:F1}/{text.Width:F1} {t.Text}");
-                if (t.ActualHeight + 3 < text.Height)
-                    issues.Add($"{test} low {t.ActualHeight:F1}/{text.Height:F1} {t.Text}");
+                // WPF may allocate the full glyph size, then crop it at layout.
+                // Measure the visible box, including its local layout clip.
+                var visible = new Rect(t.RenderSize);
+                if (VisualTreeHelper.GetClip(t) is { } clip)
+                    visible.Intersect(clip.Bounds);
+                double width = visible.IsEmpty ? 0 : visible.Width;
+                double height = visible.IsEmpty ? 0 : visible.Height;
+                if (width + 3 < text.Width && width < text.Width * .96)
+                    issues.Add($"{test} short {width:F1}/{text.Width:F1} {t.Text}");
+                if (height + 3 < text.Height)
+                    issues.Add($"{test} low {height:F1}/{text.Height:F1} {t.Text}");
                 if (English && t.Text.Any(c => c >= '\u4e00' && c <= '\u9fff') && !t.Text.Contains("简体中文"))
                     issues.Add($"{test} lang {t.Text}");
                 controls++;
@@ -46,6 +53,29 @@ public partial class Dashboard
             for (int n = 0; n < VisualTreeHelper.GetChildrenCount(v); n++)
                 Measure(VisualTreeHelper.GetChild(v, n), test);
         }
+        // Verify the audit catches both forms of clipping before trusting a clean result.
+        var clipped = new TextBlock
+        {
+            Text = "Quota status",
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.None,
+            FontSize = 18,
+            Width = 12,
+            Height = 6,
+            IsHitTestVisible = false
+        };
+        Root.Children.Add(clipped);
+        try
+        {
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+            UpdateLayout();
+            Measure(clipped, "fixture");
+            StateTests.Check(issues.Any(x => x.StartsWith("fixture short ")) &&
+                issues.Any(x => x.StartsWith("fixture low ")), $"clipped text detector (visible {clipped.IsVisible}, {clipped.ActualWidth} x {clipped.ActualHeight}, {string.Join(", ", issues)})");
+            issues.Clear();
+            controls = 0;
+        }
+        finally { Root.Children.Remove(clipped); }
         var initial = live!;
         var originalId = accountId;
         var profiles = accounts.People.ToList();
@@ -53,8 +83,43 @@ public partial class Dashboard
         var logged = archive.Reads.ToList();
         try
         {
+            var shortWindow = initial with
+            {
+                Reset = Now + 7200,
+                Stamp = Now,
+                Minutes = 300,
+                Used = 97
+            };
+            live = initial with
+            {
+                Reset = Now - 1
+            };
+            liveWindows = new() { live, shortWindow };
+            ExpireQuota(Now);
+            StateTests.Check(Active() == shortWindow && ActiveLimits().Single() == shortWindow && accountId == originalId,
+                "short-window-only fallback after the primary resets");
+            SetActiveQuota(initial, accounts.Find(originalId)!.Identity);
+            SyncCurrent(true);
+            Render();
             var another = links.First(x => x.Owner != accountId && x.Snapshot.Reset > Now);
             var alias = accounts.Find(another.Owner)!;
+            Go(6);
+            FocusAccount(originalId);
+            var pinned = PrepareExport() ?? throw new InvalidDataException("No account export");
+            var oldIds = pinned.Rows.Select(r => r.Id).ToHashSet();
+            StateTests.Check(ExportStillValid(pinned), "stable snapshot can be exported");
+            loginUnverified = true;
+            StateTests.Check(!ExportStillValid(pinned), "unconfirmed login blocks saving before quota poll completes");
+            loginUnverified = false;
+            SetActiveQuota(another.Snapshot, alias.Identity);
+            SyncCurrent(true);
+            Render();
+            StateTests.Check(accountFocus == originalId && oldIds.SetEquals(exportList.Select(r => r.Id)) && !ExportStillValid(pinned),
+                "U1 switched login cannot silently replace pinned selection or a pending CSV");
+            SetActiveQuota(initial, accounts.Find(originalId)!.Identity);
+            SyncCurrent(true);
+            Render();
+            FocusAccount(null);
             Go(1);
             sessionSearch!.Text = Alias(usage[0].SessionKey);
             OpenSession(usage[0].SessionKey);
@@ -64,7 +129,11 @@ public partial class Dashboard
             StateTests.Check(page == 0 && inspect == null && sessionSearch == null && accountId == another.Owner && query == "", "account switch invalidates old session view");
             SetActiveQuota(initial, accounts.Find(originalId)!.Identity);
             SyncCurrent(true);
+            SetWindow(another.Snapshot);
+            var pendingSave = PrepareExport() ?? throw new InvalidDataException("Missing history export");
             accounts.Observe("synthetic-conflict", another.Snapshot);
+            StateTests.Check(!ExportStillValid(pendingSave), "F09 conflict during a save dialog");
+
             SetWindow(another.Snapshot);
             StateTests.Check(ViewConflict && exportList.Count == 0 && range.Count == 0, "ambiguous historical requests cannot be exported");
         }
@@ -75,7 +144,10 @@ public partial class Dashboard
             archive.Reads = logged;
             accountId = originalId;
             live = initial;
+            liveWindows = new() { initial };
             accountOverlap = false;
+            accounts.BindWindows(Array.Empty<Limit>(), null, Now);
+            RebindWindows(Now);
             noticeUntil = 0;
             DataChanged();
             SyncCurrent(true);
@@ -224,6 +296,6 @@ public partial class Dashboard
         Go(0);
         await Layout();
         File.WriteAllLines(path + ".viewport.txt", new[] { $"resize={steps} maximize=ok views={views} controls={controls} findings={issues.Count}" }.Concat(issues));
-        StateTests.Check(!issues.Any(x => x.Contains(" BUTTON ") || x.Contains(" lang ") || x.Contains(" outside ")), "viewport controls or localization");
+        StateTests.Check(issues.Count == 0, "viewport text, hit targets or localization: " + string.Join(" | ", issues.Take(4)));
     }
 }

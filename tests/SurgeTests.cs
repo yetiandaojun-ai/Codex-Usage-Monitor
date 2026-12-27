@@ -39,6 +39,47 @@ internal static class SurgeTests
         Check(hits.Single(x => x.Kind == "cache").Value == 80 && hits.Single(x => x.Kind == "burst").Value == 6, "weighted values");
         Check(SurgeRules.Evaluate(cfg, 12, q, now, 0, new[] { q }, rows.Take(13).ToArray(), 7200).Count == 0, "insufficient sample");
         Check(SurgeRules.Evaluate(cfg, 12, q, now, now - 60, trail, rows, 7200).Count == 0, "account switch breaks history");
+        var current = q with
+        {
+            Stamp = now,
+            Used = 51
+        };
+        var switched = new List<Limit> { current with { Used = 20, Stamp = now - 900 },
+            current with { Used = 50, Stamp = now - 300 }, current };
+        var stale = PaceMath.Slope(switched, current, now, 15).seconds;
+        Check(stale == 1423 && PaceMath.Slope(switched, current, now, 15, now - 300).seconds == 14700 &&
+            !SurgeRules.Evaluate(cfg, 1, current, now, now - 300, switched, Array.Empty<Entry>(), stale)
+                .Any(x => x.Kind == "early"), "old 15-minute slope cannot leak across a switch");
+        Check(PaceMath.Slope(switched, current, now, 15, now - 299).seconds == null, "need five minutes after switch");
+        var low = new Preferences { LowLimit = 10, DailyBudget = 5 };
+        var week = current with
+        {
+            Used = 20
+        };
+        var shortLimit = new Limit(now + 5000, 300, 100, "pro", now);
+        Check(MonitorRules.Windows(week with
+        {
+            Reset = now - 1
+        }, new[] { shortLimit, week with { Reset = now - 1 } }, now).Single() == shortLimit,
+            "valid short window survives primary expiration");
+        var active = MonitorRules.Windows(week, new[] { week, shortLimit, shortLimit with { Reset = now + 5010 },
+            shortLimit with { Reset = now }, shortLimit with { Plan = "plus" } }, now);
+        var day = DateTime.Today;
+        var due = MonitorRules.Pending(low, active, 10, day, 1).ToList();
+        Check(active.Count == 2 && active[0] == week && due.Count == 2 &&
+            due.Single(x => x.Mark.Kind == "quota").Window == shortLimit, "exhausted five-hour limit plus one budget reminder");
+        low.Alerts.AddRange(due.Select(x => x.Mark));
+        active[0] = week with
+        {
+            Used = 96
+        };
+        Check(MonitorRules.Pending(low, active, 10, day, 1).Single().Window == active[0], "independent quota alert per window");
+        var unaligned = rows.ToArray();
+        unaligned[0] = unaligned[0] with
+        {
+            Meter = q
+        };
+        Check(SurgeRules.HitRates(unaligned, q, now, 0) == null, "late snapshot does not enter earlier cache interval");
         Check(SurgeRules.Evaluate(cfg, 12, q, now + 300, 0, trail, rows, 7200).Count == 0, "stale sample");
         Check(SurgeRules.Evaluate(cfg, 12, q, now, 0, new[] { before with { Plan = "prolite" } }, Array.Empty<Entry>(), 7200).Count == 0, "plan isolation");
         Check(SurgeRules.Evaluate(cfg, 12, q, now, 0, new[] { before with { Reset = before.Reset - 900 } }, Array.Empty<Entry>(), 7200).Count == 0, "reset isolation");

@@ -18,6 +18,9 @@ public partial class Dashboard
             Notify(T("没有可分享的记录", "No usage to share"));
             return;
         }
+        var ticket = PrepareExport();
+        if (ticket == null)
+            return;
         byte[] snapshot;
         try
         {
@@ -25,7 +28,7 @@ public partial class Dashboard
         }
         catch { Notify(T("用量图生成失败", "Could not create the usage image")); return; }
         var file = new SaveFileDialog { Title = T("保存匿名用量图", "Save anonymous usage image"), Filter = T("PNG 图片|*.png", "PNG image|*.png"), FileName = T("Codex用量-", "CodexUsage-") + DateTime.Now.ToString("yyyyMMdd-HHmmss", US) };
-        if (file.ShowDialog(this) != true)
+        if (file.ShowDialog(this) != true || !ConfirmExport(ticket))
             return;
         try
         {

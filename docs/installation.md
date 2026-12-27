@@ -1,4 +1,4 @@
-# 安装和排错 · Installation
+# 3.3.0 安装和排错 · Installation
 
 ## Windows x64
 
@@ -14,20 +14,32 @@ Extract the entire archive, then open **CodexUsageMonitor.exe**. Both builds tar
 These builds are unsigned. Verify the source and the SHA-256 checksum before running a downloaded binary. A checksum supplied by the same distributor can detect transfer errors but does not establish the publisher’s identity.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexUsageMonitor-3.2.1-win-x64-portable.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexUsageMonitor-3.3.0-win-x64-portable.zip
 ```
 
-Compare the result with the matching entry in `SHA256SUMS`. To build from source, use the source repository's `CONTRIBUTING.md`.
+将示例文件名换为实际文件名，逐项核对同批 `SHA256SUMS`。源码包需先构建，见源码中的 `CONTRIBUTING.md`。
+
+Substitute the actual filename and compare the hash with the matching entry in `SHA256SUMS`. Build the source ZIP using its `CONTRIBUTING.md`.
 
 ## 第一次运行 · First launch
 
-1. **Try demo** (进入演示) opens a sample workspace. You can also start it directly with `CodexUsageMonitor.exe --demo`. It uses in-memory fixtures and keeps settings for the current run only.
-2. **Use local data** (启用本机数据) enables local session indexing and quota queries through the installed Codex CLI. Review the executable shown in the welcome dialog first. A separate API key is unnecessary. Account queries may contact the service through Codex.
-3. Under **General** (常规), open **Connection settings** (连接设置) to review detection or choose a trusted `codex.exe`. **Auto-detect** (自动检测) returns to automatic discovery. The monitor does not install Codex or sign you in.
+1. **进入演示 · Try demo**　使用模拟数据，无需登录。Run `CodexUsageMonitor.exe --demo` for an in-memory workspace.
+2. **仅查看本机历史 · Local history only**　先核对目录，再读取会话和建立索引。Review the folder to index local logs without launching Codex.
+3. **连接并同步 · Connect and sync**　另需核对并确认 `codex.exe` 路径。Also confirm the full path to a trusted CLI. Codex may go online to query your signed-in account and quota. No separate API key is needed.
 
-优先使用已确认的手动路径。自动检测会检查运行中的商店版客户端、常见安装位置、npm 原生程序目录，再检查 PATH 中的绝对本机目录。手动设置的路径失效时请重新选择。不要把脚本、下载目录里来源不明的同名程序或网络共享当作 CLI。
+在「常规 → 连接设置」用「自动检测」查找候选，或用「选择程序」指定本机安装。可聚焦路径框复制完整路径。助手只运行已确认路径下的程序。程序更新后路径改变时，请重新核对。不要选择脚本、网络共享或来历不明的程序。
 
-默认从 Windows 当前用户目录的 `.codex` 查找会话。使用自定义目录时，在启动前将环境变量 `CODEX_HOME` 设置为该目录的绝对路径。不要把它指向助手的安装目录。
+默认目录为 `%USERPROFILE%\.codex`。自定义目录请在启动前设置 `CODEX_HOME` 绝对路径。切换目录时先从托盘退出，再在新环境下启动。请留意，临时设置的变量可能不会传给下次 Windows 登录启动的助手。
+
+Use **General → Connection settings → Auto-detect** or **Browse** to choose a program. Focus the path field to copy it. If the approved location changes, review the replacement path. To switch data folders, exit from the tray and restart with an absolute `CODEX_HOME` path. A variable set only in a terminal may be absent at Windows sign-in.
+
+## 升级和恢复 · Upgrade and recovery
+
+1. 从托盘退出旧版，备份 `%LOCALAPPDATA%\CodexUsageMonitor` 和自定义 `rates.json`。将新版解压到独立目录。每个数据目录都有自己的设置、任务和月报。
+2. 首次启用本机历史或同步前，如检测到旧档案，确认全部旧记录来自上方目录后，才勾选「我确认旧资料全部来自上方目录，导入旧档案」。旧档案混用过多个目录或无法核实时，请跳过导入。
+3. 助手保留原件，从日志重建索引。导入不合并已有档案。请重新检查标题、联网汇率和提醒选项。如设置读取失败，先解除文件占用后重试，有有效备份时可选择恢复。恢复可能撤销上次保存之后的修改。
+
+Exit the old version from the tray, back up the monitor folder and custom rates, then extract the new build separately. On first use, select **I confirm all old records belong here. Import them.** only if the entire old profile belongs to this folder. Skip mixed or uncertain data. Import keeps the originals and requires an empty destination. Check title, rate and alert settings again. If settings cannot be read, release any file lock and retry. Restoring an available backup can discard newer changes.
 
 ## 设置 · Settings
 
@@ -52,6 +64,9 @@ Text size and interface zoom are independent. The main window can limit the effe
 | 未找到程序 | 打开 Codex，再点自动检测。只有 npm 启动脚本时，请选它所对应的原生 codex.exe |
 | 已连接但没有用量 | 确认 CODEX_HOME 与实际客户端相同，查看是否已有本地会话和可识别的额度记录 |
 | 额度未同步 | 确认已在 Codex 登录，检查网络与 CLI 是否支持 app-server，再按 F5。仍可查看已有的本机周期 |
+| 账号读数未确认 | 先检查登录状态。身份不明时已确认的账号保留原读数，不能据此推断当前账号的可用额度 |
+| 无法比较任务或保存 CSV | 等待扫描完成，确认时间段、账号、价格表及冲突状态。保存期间范围变化时请重新打开详情，核对对象后再导出 |
+| 切换目录后看不到旧月报 | 核对启动时的 `CODEX_HOME`。切回原目录需从托盘退出后重新启动。不要单独复制账号账本 |
 | 未显示标题 | 默认采用匿名编号。主动开启本机标题后，数据库缺失或结构不兼容仍会回退匿名编号 |
 | 无法点击悬浮窗 | 单击系统托盘中的助手图标撤销穿透，或使用托盘右键菜单 |
 | 关闭后仍在运行 | 可能已启用收起到托盘。右键助手的托盘图标并选择退出 |
@@ -62,17 +77,25 @@ Text size and interface zoom are independent. The main window can limit the effe
 
 Windows controls the final appearance of Mica and Acrylic. Native effects require Windows 11 22H2 or later with transparency enabled. Unsupported configurations use a themed gradient. High contrast uses a solid background.
 
-**升级与卸载**　卸载前先关闭「登录 Windows 时启动」。升级时先从托盘退出助手，把新版解压到独立目录，保留自定义的 `rates.json` 副本。3.2 沿用 3.1 开源版数据目录，不会自动迁移个人版 3.0 的设置。删除软件目录不会清除本机统计，清理方法见[隐私说明](privacy.md)。
+**读屏**　聚焦用量趋势或剩余额度图，按左右键逐点移动，按 Home / End 跳到首尾。图表通过 Windows UI Automation 提供当前点的时间、数值和单位或缺测状态。实际朗读取决于读屏软件及设置。
 
-**Updating or removing**　Disable **Start at sign-in** before uninstalling. To update, exit from the tray and extract a new copy into a separate folder. Version 3.2 reuses the 3.1 public build’s data directory. Keep a backup of your custom rates. See [Privacy](privacy.md) for the local data location and removal steps.
+**Screen readers**　Focus the usage or remaining-quota chart. Use Left / Right to move between points and Home / End to jump to the ends. Windows UI Automation exposes the selection, including missing values. Spoken output depends on your reader and its settings.
+
+卸载前先关闭「登录 Windows 时启动」。删除软件目录不会清除本机统计。Disable **Start at sign-in** before removing the application. See [隐私说明 · Privacy](privacy.md) for local data removal.
 
 ## 核对用量 · Checking totals
 
-- 总 Token 为输入加输出，净 Token 为总量减缓存读取。缓存写入包含在非缓存输入中，按单独的写入费率计算。推理输出只统计一次。逐笔 CSV 保留原 16 列，并在最后增加缓存写入量和当次导出采用的美元兑人民币汇率。
-- 日统计采用当地零点至次日零点的半开区间，夏令时切换日可能为 23 或 25 小时。月报按每个周期在该月内的末次有效快照统计，跨月周期可出现在两个月。缺少可靠归属时不推断账号。
-- 本轮不足所选观察时长时，速度按本轮已过时间折算。额度已用比例明显回落后会重新取样。耗尽时间依据上次观测推算，过旧或不足的样本不会用于倒计时。未定价的部分不计入金额，已知金额旁的星号表示有未计价请求。
-- 从旧版升级后首次建索引可能稍慢。F5 会复查日志。对于文件大小和修改时间均未改变的大文件，只抽查开头、中间和末尾，未覆盖位置的改写仍有可能漏检。
+- **日志与归属**　自动更新采用增量扫描，可能漏掉旧内容的局部改写，即使随后追加过新行。**F5** 会从头读取普通和 Zstd 压缩日志，耗时与磁盘读取量可能明显增加。只统计近 30 天内可识别的请求。相同响应去重后按原始额度周期匹配。缺失或无效快照会截断匹配，不能确认的请求不分给后续账号。
+- **Token 与费用**　总量为输入加输出，净量再扣除缓存读取。缓存写入已包含在非缓存输入中，按价格表的 30 分钟写入档估算。推理计入输出。逐笔 CSV 最后两列为缓存写入量与导出汇率。未知模型、无效速度或缺价项保留 Token，金额旁的星号表示有未计价请求。
+- **额度与速度**　「额度监测」中查看各有效窗口的剩余量和重置时间。周额度与短窗口分开提醒，同一请求只算一次。切换账号或观察中断后重新取样，速度按照实际观察时长折算。剩余 Token 估算至少需要 8 笔请求及对应快照落在同一观察段，跨度至少 2 分钟、额度变化至少 3 个百分点。耗尽时间需要至少 5 分钟和 1 个百分点的变化。过旧或未同步读数会暂停预测。
+- **日与月**　每日用量从当地零点算至次日零点，不含终点。夏令时切换日可能为 23 或 25 小时。月报固定使用建档时区，切换时区后可能与本地每日页跨日。每月按周期取该月最后一次有效观测，即使当时没有新请求。跨月的同一周期可能在两个月出现，请勿累加其百分比。
+- **修正历史**　月报保留当前月及前 23 个月。完整扫描覆盖的日期可减计或清零。30 天边界截断日保留已有汇总并提示待核验。扫描失败或时钟回退时保留上次月报。档案内美元费率混用会提示，人民币按当前汇率折算。
+- **任务与导出**　启动或日志、身份和费率变化后分批复核任务。可回看的完整区间内，迟到超过十分钟的请求仍可补计。归属冲突、明细过期或无法核准金额时保留原汇总，暂停比较和导出。若保存期间目标或记录已变，请复查后重新导出。
 
-Total tokens include cached input. Net tokens subtract cache reads. Cache writes are a subset of uncached input, billed at the write rate. Reasoning is part of model output. The two appended request CSV columns show cache writes and the USD/CNY rate in effect at export time.
+**Logs and costs**　Automatic scans can miss edits to earlier bytes, even after an append. **F5** rereads plain and compressed logs from the start. This can be slow. Matching uses deduplicated responses in the last 30 days. Missing readings break the match. Net tokens exclude cache reads. Cache writes are part of uncached input and use the 30-minute estimate. Reasoning is part of output. An asterisk marks a partial price. The last two request CSV columns show cache writes and the export exchange rate.
 
-Local days follow actual midnight boundaries. Monthly summaries use the last observed reading for each cycle within the selected month. Recent rates use the elapsed part of a new cycle. Forecasts are based on the last observation and can pause after a drop in the used percentage or a stale reading. An asterisk means part of the amount is unpriced. The initial index rebuild may take longer after an upgrade. Manual refresh samples large files at the start, midpoint and end when size and modification time are unchanged.
+**Quota and pace**　Short and weekly windows have separate resets and alerts. Requests count once. Rates use the actual observation time after a sign-in change or interruption. Remaining tokens require at least eight requests and their readings in the same interval spanning two minutes and three percentage points. Time to depletion requires at least five minutes and one percentage point. Stale readings pause forecasts.
+
+**History**　Daily views use local midnight boundaries. Monthly reports keep the archive’s time zone for up to 24 calendar months. A cycle can have a closing reading in two months, even without new requests. Avoid adding those percentages. Complete days can be corrected down to zero. A clipped day keeps its earlier totals pending review. Scan errors or clock rollback preserve the last report.
+
+**Tasks and exports**　Late requests can still correct a task after ten minutes while the whole interval is available. Unverified totals stay visible with comparison and export paused. If a save is cancelled because the selection or records changed, reopen the details and confirm the target before exporting again.

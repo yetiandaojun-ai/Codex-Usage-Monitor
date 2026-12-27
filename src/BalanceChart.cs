@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Input;
 using System.Windows.Media;
 namespace UsageDesk;
@@ -11,6 +13,8 @@ sealed class BalanceChart : FrameworkElement
     readonly List<Limit> points;
     readonly bool dark;
     int hover = -1;
+    bool keyboard;
+    string reading = "";
     readonly Typeface font = new(UiStyle.Font, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
     double plotLeft, plotRight;
     public BalanceChart(List<Limit> source, bool dark)
@@ -19,12 +23,14 @@ sealed class BalanceChart : FrameworkElement
         this.dark = dark;
         ClipToBounds = true;
         Focusable = true;
-        System.Windows.Automation.AutomationProperties.SetName(this, T("剩余额度变化，方向键查看各时间点", "Remaining quota. Use arrow keys to inspect readings."));
+        AutomationProperties.SetName(this, T("剩余额度变化", "Remaining quota"));
+        UpdateReading();
         MouseMove += (_, e) =>
         {
             var x = e.GetPosition(this).X;
-            if (points.Count < 2)
+            if (points.Count == 0)
                 return;
+            keyboard = false;
             var time = points[0].Stamp + Math.Clamp((x - plotLeft) / Math.Max(1, plotRight - plotLeft), 0, 1) * (points[^1].Stamp - points[0].Stamp);
             int a = 0, b = points.Count - 1;
             while (a < b)
@@ -37,24 +43,64 @@ sealed class BalanceChart : FrameworkElement
             }
             Set(a > 0 && time - points[a - 1].Stamp < points[a].Stamp - time ? a - 1 : a);
         };
-        MouseLeave += (_, _) => Set(-1);
-        LostKeyboardFocus += (_, _) => Set(-1);
+        MouseLeave += (_, _) =>
+        {
+            if (!keyboard)
+                Set(-1);
+        };
+        GotKeyboardFocus += (_, _) =>
+        {
+            keyboard = true;
+            Set(points.Count - 1);
+        };
+        LostKeyboardFocus += (_, _) =>
+        {
+            keyboard = false;
+            Set(-1);
+        };
         KeyDown += (_, e) =>
         {
             if (points.Count == 0)
                 return;
-            if (e.Key is Key.Left or Key.Right or Key.Home or Key.End)
+            if (e.Key == Key.Escape && hover >= 0)
             {
+                keyboard = false;
+                Set(-1);
+                e.Handled = true;
+            }
+            else if (e.Key is Key.Left or Key.Right or Key.Home or Key.End)
+            {
+                keyboard = true;
                 Set(e.Key == Key.Home ? 0 : e.Key == Key.End ? points.Count - 1 : Math.Clamp((hover < 0 ? points.Count - 1 : hover) + (e.Key == Key.Left ? -1 : 1), 0, points.Count - 1));
                 e.Handled = true;
             }
         };
+    }
+    protected override AutomationPeer OnCreateAutomationPeer() => new ChartAutomationPeer(this, () => reading);
+
+    static string Percentage(Limit point) => point.Left.ToString("0.#", CultureInfo.InvariantCulture) + "%";
+    static string Caption(Limit point)
+    {
+        string time = ChartTime.Label(point.Stamp, "MM/dd HH:mm:ss");
+        string pct = Percentage(point);
+        return T($"{time}    剩余 {pct}", $"{time}    {pct} left");
+    }
+    static string NoReadings => T("暂无额度记录", "No quota readings.");
+    void UpdateReading()
+    {
+        string value = points.Count == 0 ? NoReadings : hover < 0
+            ? T("未选择，最新记录 ", "No selection. Latest ") + Caption(points[^1])
+            : T("已选 ", "Selected ") + Caption(points[hover]);
+        string help = points.Count == 0 ? "" : T("左右键查看相邻记录，Home 和 End 到首尾，Esc 取消选择。",
+            "Use Left and Right to inspect readings, Home and End for the first and last, Esc to clear selection.");
+        ChartAutomationPeer.Update(this, ref reading, value, help);
     }
     void Set(int index)
     {
         if (index != hover)
         {
             hover = index;
+            UpdateReading();
             InvalidateVisual();
         }
     }
@@ -68,7 +114,7 @@ sealed class BalanceChart : FrameworkElement
         var w = ActualWidth;
         double scale = UiStyle.TextScale;
         double y0 = 20 * scale, y1 = ActualHeight - 27 * scale;
-        if (w < 120 || points.Count == 0 || y1 <= y0)
+        if (w < 120 || y1 <= y0)
             return;
         dc.DrawRectangle(Brushes.Transparent, null, new Rect(RenderSize));
         Brush brush(string hex) => new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
@@ -77,6 +123,12 @@ sealed class BalanceChart : FrameworkElement
         var ink = new SolidColorBrush(trace);
         var line = new Pen(brush(dark ? "#32405A" : "#E1E8F2"), 1);
         FormattedText TextFor(string text, Brush color) => new(text, CultureInfo.GetCultureInfo(English ? "en-US" : "zh-CN"), FlowDirection.LeftToRight, font, 12.5 * scale, color, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+        if (points.Count == 0)
+        {
+            var message = TextFor(NoReadings, label);
+            dc.DrawText(message, new Point((w - message.Width) / 2, (ActualHeight - message.Height) / 2));
+            return;
+        }
         var min = 100d;
         var max = 0d;
         foreach (var p in points)
@@ -158,9 +210,8 @@ sealed class BalanceChart : FrameworkElement
         if (hover >= 0)
             dc.DrawLine(new Pen(ink, 1), new Point(px, y0), new Point(px, y1));
         dc.DrawEllipse(ink, new Pen(Brushes.White, 1.5), new Point(px, py), 4.5, 4.5);
-        string pct = $"{point.Left:0.#}%";
-        string time = ChartTime.Label(point.Stamp, "MM/dd HH:mm:ss");
-        var caption = TextFor(hover >= 0 ? T($"{time}    剩余 {pct}", $"{time}    {pct} left") : pct, Brushes.White);
+        string pct = Percentage(point);
+        var caption = TextFor(hover >= 0 ? Caption(point) : pct, Brushes.White);
         if (caption.Width > w - 14)
             caption = TextFor($"{point.Stamp.Local():HH:mm}  {pct}", Brushes.White);
         double bh = Math.Ceiling(caption.Height) + 6;

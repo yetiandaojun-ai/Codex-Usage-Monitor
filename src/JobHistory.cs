@@ -17,7 +17,17 @@ public partial class Dashboard
     static long SecondsOf(Measurement m) => Math.Max(0, m.End - m.Start);
     string JobSpan(Measurement m) => $"{m.Start.Local():MM/dd HH:mm:ss}  —  " + (m.Running ? T("现在", "Now") :
         Math.Max(m.Start, m.End - 1).Local().ToString(m.Start.Local().Date == Math.Max(m.Start, m.End - 1).Local().Date ? "HH:mm:ss" : "MM/dd HH:mm:ss"));
-    string JobInfo(JobResult j) => j.Meter.Title + "\n" + JobOwner(j.Meter) + " · " + PlanLabel(j.Meter.Plan) + " · " + j.DisplayReason + "\n" + JobSpan(j.Meter);
+    string JobChange(JobResult j)
+    {
+        string Detail(JobNumbers n) => T($"{N(n.Calls)} 笔 / {N(n.All)} Token / {JobCash(n)}",
+            $"{N(n.Calls)} requests / {N(n.All)} tokens / {JobCash(n)}");
+        if (j.Candidate != null)
+            return T("价格表已变更或旧价格不明。保留原记录，暂停比较。", "Rates changed or could not be verified. Saved values retained. Comparison paused.") +
+                "\n" + Detail(j.Values) + " → " + Detail(j.Candidate);
+        return j.Previous != null ? T("重核前后  ", "Before and after verification  ") + Detail(j.Previous) + " → " + Detail(j.Values) : "";
+    }
+    string JobInfo(JobResult j) => j.Meter.Title + "\n" + JobOwner(j.Meter) + " · " + PlanLabel(j.Meter.Plan) + " · " + j.DisplayReason + "\n" +
+        JobSpan(j.Meter) + (JobChange(j) is { Length: > 0 } change ? "\n" + change : "");
     void NameJob(Measurement? selected = null)
     {
         var dlg = SessionPopup(selected == null ? T("新建计量", "New task") : T("命名任务", "Name task"));
@@ -43,7 +53,7 @@ public partial class Dashboard
         var save = ActionButton(selected == null ? T("开始计量", "Start tracking") : T("保存", "Save"), () =>
         {
             if (selected == null && (initial == null || !initial.Same(Active()) || startAccount != accountId ||
-                prefs.Spot is { Running: true } || offline || accountOverlap))
+                prefs.Spot is { Running: true } || !CanTrack(Active())))
             {
                 note.Text = T("账号或计量状态已变更，请关闭后重新打开。", "The account or task changed. Reopen this dialog.");
                 note.Foreground = B(Warm);
@@ -120,7 +130,7 @@ public partial class Dashboard
             Sidebar();
             Render(true);
         }, "check") : ActionButton(T("新建计量", "New task"), () => NameJob(), "play", true);
-        action.IsEnabled = ready && (run || Active() != null && !offline && !accountOverlap);
+        action.IsEnabled = ready && (run || CanTrack(Active()));
         container.Child = Pad(Col("a * a", scope, new Grid(), action), 22, 13, 22, 13);
     }
     void CompareJob(string id)
@@ -180,7 +190,7 @@ public partial class Dashboard
     }
     FrameworkElement RunningJob(Measurement m)
     {
-        var partial = JobConflict(m) || m.Start < Now - Journal.HistorySeconds;
+        var partial = JobPending(m, Now);
         var values = JobNumbers.From(Totals.Sum(JobEntries(m, Now), tariff, Now, 0));
         measureDuration = Txt(T("计量中  ·  ", "Running  ·  ") + m.Elapsed(Now), 12.5, Teal, true);
         var status = Mid(Box(measureDuration, Aqua, 7, 6));
@@ -204,7 +214,7 @@ public partial class Dashboard
         var main = Stack();
         if (prefs.Spot is { Running: true } m && (jobScope == 0 || accountId > 0 && m.Account == accountId))
             main.Children.Add(Pad(RunningJob(m), 0, 0, 0, 16));
-        JobResult? Lookup(string? id) => items.FirstOrDefault(j => j.Meter.Id == id && !j.Incomplete && !JobConflict(j.Meter));
+        JobResult? Lookup(string? id) => items.FirstOrDefault(j => j.Meter.Id == id && !JobBlocked(j));
         var a = Lookup(jobA);
         var b = Lookup(jobB);
         if (a == null)
@@ -236,8 +246,9 @@ public partial class Dashboard
         {
             var item = j.Meter;
             var v = j.Values;
-            bool blocked = JobConflict(item) || j.Incomplete;
-            var task = Mid(Stack(Txt(item.Title, 13, Ink, true), Pad(Txt(DateLabel(item.Start), 12, Sub), 0, 5)));
+            bool blocked = JobBlocked(j);
+            var stamp = j.Original == null && j.Candidate == null ? "" : T("已重核 · ", "Rechecked · ");
+            var task = Mid(Stack(Txt(item.Title, 13, Ink, true), Pad(Txt(stamp + DateLabel(item.Start), 12, stamp == "" ? Sub : Purple), 0, 5)));
             var login = Mid(Stack(Txt(JobOwner(item), 12.5), Pad(Txt(PlanLabel(item.Plan), 12, Sub), 0, 5)));
             var row = Col(cols, Pad(task, 0, 0, 8), Pad(login, 0, 0, 5), End(Txt(item.Elapsed(Now), 12.5)),
                 End(Txt(blocked ? T("待确认", "Pending") : Num(v.All), 13, blocked ? Warm : Ink, true)), End(Txt(blocked ? "—" : JobCash(v), 13, Ink, true)));
@@ -257,18 +268,36 @@ public partial class Dashboard
         main.Children.Add(Pad(AccountNote(T("点任务行查看详情、改名或导出。选择两项对比用量、时长与费用。计量包含所选账号在本机该周期内的所有会话和子代理。", "Select a task to view, rename or export it. Compare two tasks by duration, tokens and cost. Tracking includes all local sessions and subagents for that account and cycle.")), 2, 10, 2, 8));
         return main;
     }
+    readonly record struct JobExportState(JobVersion Version, int Account, long Login, Limit? Current, Tariff Prices);
+    JobExportState JobExportContext() => new(CurrentJobVersion, accountId, loginVersion, live, tariff);
+    bool CheckJobExport(JobResult job, JobExportState expected, List<Entry> shown, out List<Entry> verified)
+    {
+        verified = new();
+        if (closing || !ready || reading || getting || offline || accountOverlap || accountId <= 0 ||
+            live == null || live.Reset <= Now || loginUnverified || loginChanged != 0 || source.LoginVersion() != loginVersion ||
+            JobExportContext() != expected || JobBlocked(job) || JobPending(job.Meter, Now) ||
+            prefs.Jobs.FirstOrDefault(j => j.Meter.Id == job.Meter.Id) != job)
+            return false;
+        var fresh = JobEntries(job.Meter, Now);
+        if (fresh.Count == 0 || !shown.SequenceEqual(fresh) ||
+            JobNumbers.From(Totals.Sum(fresh, tariff, Now, 0)) != job.Values ||
+            JobExportContext() != expected || source.LoginVersion() != loginVersion)
+            return false;
+        verified = fresh;
+        return true;
+    }
     void JobDetail(JobResult job)
     {
         var m = job.Meter;
         var v = job.Values;
-        bool blocked = JobConflict(m) || job.Incomplete;
-        var prices = tariff;
+        bool blocked = JobBlocked(job);
+        var context = JobExportContext();
         var rows = JobEntries(m, Now);
         var summary = JobNumbers.From(Totals.Sum(rows, tariff, Now, 0));
         bool canExport = !blocked && rows.Count > 0 && summary == v;
         var dlg = SessionPopup(T("计量详情", "Task details"));
         var label = Tip(Txt(m.Title, 17, Ink, true), m.Title);
-        var head = Col("* a", Pad(label, 0, 0, 8), Chip(job.DisplayReason, Sub, Light));
+        var head = Col("* a", Pad(label, 0, 0, 8), Chip(blocked ? T("待核验", "Pending") : job.DisplayReason, Sub, Light));
         var lines = Stack(head, Pad(Txt(JobOwner(m) + "  ·  " + PlanLabel(m.Plan), 12.5, Sub), 0, 8),
             Pad(Txt(JobSpan(m) + "    " + m.Elapsed(Now), 12.5, Sub), 0, 5));
         if (!blocked)
@@ -289,7 +318,9 @@ public partial class Dashboard
             Item(T("API 等值", "Est. USD"), JobCash(v), true);
             lines.Children.Add(Pad(PanelCard(rowsPanel, 15), 0, 15));
         }
-        var hint = blocked ? T("周期归属冲突或计量区间超过本机日志范围，无法完整复核。", "The account is ambiguous or the task exceeds local log coverage. Full verification is unavailable.") :
+        if (JobChange(job) is { Length: > 0 } change)
+            lines.Children.Add(Pad(AccountNote(change, Purple), 0, 11));
+        var hint = blocked ? T("账号、日志或费率仍待核验。保留归档，暂停对比和导出。", "Account, logs or rates pending verification. Saved values retained. Comparison and export paused.") :
             !canExport ? (v.Calls == 0 ? T("此时段没有可导出的请求。", "No requests to export for this period.") : T("日志或价格表已变化。保留原始快照，暂停导出不一致的明细。", "Logs or prices have changed. The saved snapshot is preserved. Export is disabled because the details differ.")) :
             T("CSV 仅含统计字段和匿名会话编号，未包含任务名称。", "The CSV includes usage and anonymous session IDs. The task name is omitted.");
         lines.Children.Add(Pad(AccountNote(hint, blocked ? Warm : Sub), 0, 11));
@@ -297,17 +328,17 @@ public partial class Dashboard
             lines.Children.Add(Pad(AccountNote(T($"{v.Unpriced} 笔未定价，金额仅含可估算的请求。", $"Cost excludes {N(v.Unpriced)} unpriced {(v.Unpriced == 1 ? "request" : "requests")}."), Warm), 0, 5));
         var saveFile = ActionButton(T("导出明细", "Export CSV"), () =>
         {
-            if (JobConflict(m))
+            if (!CheckJobExport(job, context, rows, out _))
             {
-                Notify(T("计量归属已变化，请重新打开", "The task’s account changed. Reopen the details."));
+                Notify(T("账号或明细尚未核实，请同步后重新打开任务。", "Sync the account and usage, then reopen the task."));
                 dlg.DialogResult = false;
                 return;
             }
-            var file = new SaveFileDialog { Title = T("导出任务的匿名请求", "Export anonymous task requests"), Filter = T("CSV 表格|*.csv", "CSV files|*.csv"), FileName = T("Codex计量-", "Codex-task-") + m.Start.Local().ToString("yyyyMMdd-HHmmss", US) };
+            var file = new SaveFileDialog { Title = T("导出任务", "Export task") + " · " + JobOwner(m) + " · " + JobSpan(m), Filter = T("CSV 表格|*.csv", "CSV files|*.csv"), FileName = T("Codex计量-", "Codex-task-") + m.Start.Local().ToString("yyyyMMdd-HHmmss", US) };
             if (file.ShowDialog(dlg) != true)
                 return;
             // A sync can finish while the native save dialog is open.
-            if (JobConflict(m) || prefs.Jobs.FirstOrDefault(x => x.Meter.Id == m.Id)?.Values != v)
+            if (!CheckJobExport(job, context, rows, out var verified))
             {
                 Notify(T("计量结果或归属已变化，请重新打开任务后导出。", "The saved task or account changed. Reopen the task to export."));
                 dlg.DialogResult = false;
@@ -315,7 +346,7 @@ public partial class Dashboard
             }
             try
             {
-                WriteCsv(file.FileName, rows, prices);
+                WriteCsv(file.FileName, verified, context.Prices);
                 Notify(T($"已导出 {N(rows.Count)} 笔请求", $"Exported {N(rows.Count)} {(rows.Count == 1 ? "request" : "requests")}."));
                 dlg.DialogResult = false;
             }

@@ -2,11 +2,12 @@
 [CmdletBinding()]
 param(
     [switch] $NoBuild,
+    [switch] $Offline,
     [switch] $IncludePreview
 )
 
 . "$PSScriptRoot/common.ps1"
-if (-not $NoBuild) { & "$PSScriptRoot/build.ps1" }
+if (-not $NoBuild) { & "$PSScriptRoot/build.ps1" -Offline:$Offline }
 $exe = Join-Path $artifacts 'build' "$appName.exe"
 Invoke-MonitorTest -Exe $exe -OutputDirectory (New-MonitorRun 'test') -IncludePreview:$IncludePreview
 

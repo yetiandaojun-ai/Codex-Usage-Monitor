@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,7 +14,7 @@ internal sealed record Measurement(long Start, long End, string Plan, long Reset
     public bool Matches(Limit? q) => q != null && q.Reset > 0 && Reset > 0 && Start > 0 && Start < Reset &&
         string.Equals(q.Plan, Plan, StringComparison.OrdinalIgnoreCase) &&
         Minutes == q.Minutes && Math.Abs(Reset - q.Reset) <= 30;
-    public bool OwnedBy(int account, Limit? q, bool overlap) => !overlap && (Account == 0 || Account == account) && Matches(q);
+    public bool OwnedBy(int account, Limit? q, bool overlap) => !overlap && Account > 0 && Account == account && Matches(q);
     public long Until(long now) => Math.Min(Reset, End == 0 ? (now == long.MaxValue ? now : now + 1) : End);
     public bool Includes(long unix, long now) => unix >= Start && unix < Until(now);
     public Measurement Finish(long now) => this with { End = Math.Max(Start, Until(now)) };
@@ -32,8 +33,34 @@ internal sealed record JobNumbers(long Calls, long Input, long Cache, long Outpu
     [JsonIgnore] public long Net => All - Cache;
     public static JobNumbers From(Totals t) => new(t.Calls, t.Input, t.Cache, t.Output, t.Unpriced, t.Cash);
 }
-internal sealed record JobResult(Measurement Meter, JobNumbers Values, string Reason, bool Incomplete = false)
+internal sealed record JobResult(Measurement Meter, JobNumbers Values, string Reason, bool Incomplete = false,
+    string? PriceKey = null, JobNumbers? Original = null, JobNumbers? Candidate = null, JobNumbers? Previous = null)
 {
+    // Keep the initial aggregate. A partial scan or a different rate card
+    // must never silently replace saved charges with today's estimate.
+    internal JobResult Reconcile(JobResult next)
+    {
+        if (next.Meter != Meter)
+            throw new InvalidOperationException();
+        if (next.Incomplete)
+            return this with
+            {
+                Incomplete = true,
+                Candidate = null
+            };
+        if (Values != next.Values && PriceKey != next.PriceKey && (Values.Calls > 0 || Original != null))
+            return this with
+            {
+                Incomplete = true,
+                Candidate = next.Values
+            };
+        return next with
+        {
+            PriceKey = Values.Calls == 0 && Original == null ? next.PriceKey : PriceKey ?? next.PriceKey,
+            Original = Original ?? (Values == next.Values ? null : Values),
+            Previous = Values == next.Values ? Previous : Values
+        };
+    }
     // Reason is persisted using the original values. Localize only the visible caption.
     [JsonIgnore]
     public string DisplayReason => English ? Reason switch
@@ -66,9 +93,7 @@ sealed partial class Preferences
         var old = Jobs[at];
         // Late records may refine totals, but never move the saved interval
         // or its owner just because a duplicate task identifier was supplied.
-        if (old == result || old.Values.Calls > result.Values.Calls ||
-            old.Meter.Start != m.Start || old.Meter.End != m.End ||
-            old.Meter.Account != m.Account || !old.Meter.Matches(m.Window))
+        if (old == result || old.Meter != m || old.Values.Calls > result.Values.Calls)
             return false;
         Jobs[at] = result;
         return true;
@@ -78,7 +103,8 @@ public partial class Dashboard
 {
     const int Measuring = 4;
     TextBlock? meterLabel, measureDuration;
-    Measurement? CurrentMeasurement => prefs.Spot is { } m && m.OwnedBy(accountId, Active(), accountOverlap) ? m : null;
+    Measurement? CurrentMeasurement => prefs.Spot is { } m && m.OwnedBy(accountId, Active(), accountOverlap)
+        && !JobConflict(m) ? m : null;
     bool MeasuringHere => period == Measuring && picked == null;
     string MeasurementText
     {
@@ -90,22 +116,59 @@ public partial class Dashboard
             return m.Running ? T("计量中 ", "Live ") + m.Elapsed(Now) : T("查看上次计量", "Last task");
         }
     }
-    bool JobConflict(Measurement m)
+    bool JobConflict(Measurement m) => JobConflict(m, Now);
+    bool JobConflict(Measurement m, long now)
     {
+        if (m.Account <= 0 || string.IsNullOrWhiteSpace(accounts.Find(m.Account)?.Identity) ||
+            string.IsNullOrWhiteSpace(m.Plan) || m.Minutes <= 0 || m.Start < m.Window.Start - 30 ||
+            m.Start >= m.Reset || m.Start < now - Journal.HistorySeconds || accounts.Conflict(m.Window))
+            return true;
         var links = accounts.Matches(m.Window);
-        return links.Any(l => m.Account != 0 && l.Owner != m.Account) || links.Select(l => l.Owner).Distinct().Skip(1).Any();
+        return links.Any(l => l.Owner != m.Account) || !links.Any(l => l.Automatic &&
+            l.Snapshot.Stamp >= now - Journal.HistorySeconds && l.Snapshot.Stamp <= now);
     }
     List<Entry> JobEntries(Measurement m, long now)
     {
-        if (JobConflict(m))
+        if (JobConflict(m, now))
             return new();
-        return book.Collect(m.Window, now).Where(e => m.Includes(e.Time, now)).ToList();
+        return book.CollectRange(m.Window, now, m.Start, m.Until(now));
     }
+    Tariff? jobTariff;
+    string jobPriceKey = "";
+    string JobPriceKey()
+    {
+        if (jobTariff?.Models != tariff.Models || jobTariff.LongThreshold != tariff.LongThreshold)
+        {
+            jobTariff = tariff;
+            jobPriceKey = Json.Hash(JsonSerializer.Serialize(new
+            {
+                tariff.LongThreshold,
+                Models = tariff.Models.OrderBy(p => p.Key, StringComparer.Ordinal)
+            }));
+        }
+        return jobPriceKey;
+    }
+    bool JobPending(Measurement m, long now) => !ready || fetchFailed || book.Faults != 0 ||
+        m.End > now + 1 || !IsSample && m.End > book.ScannedAt || JobConflict(m, now) ||
+        book.CountUnknown(m.Start, m.Until(now)) > 0;
+    long awaitJobScan = long.MaxValue;
     JobResult JobSnapshot(Measurement m, string reason, long now)
     {
+        long revision = book.Revision;
         var data = Totals.Sum(JobEntries(m, now), tariff, now, 0);
-        return new(m, JobNumbers.From(data), reason, m.Start < now - Journal.HistorySeconds || JobConflict(m));
+        if (!IsSample && m.End > book.ScannedAt)
+            awaitJobScan = Math.Min(awaitJobScan, m.End);
+        return new(m, JobNumbers.From(data), reason, JobPending(m, now) || revision != book.Revision, JobPriceKey());
     }
+    readonly record struct JobVersion(Journal Book, long Rows, long Owners, string Prices, bool Failed);
+    JobVersion CurrentJobVersion => new(book, book.Revision, accounts.Revision, JobPriceKey(), fetchFailed);
+    JobVersion jobVersion;
+    readonly HashSet<string> verifiedJobs = new(StringComparer.Ordinal);
+    int jobCursor, jobRemaining;
+    bool JobBlocked(JobResult job) => job.Incomplete || !ready || jobVersion != CurrentJobVersion ||
+        !verifiedJobs.Contains(job.Meter.Id) || JobConflict(job.Meter);
+    bool JobExportReady => page >= 3 || !MeasuringHere || CurrentMeasurement is { } m && !JobPending(m, Now) &&
+        (m.Running || prefs.Jobs.Any(j => j.Meter == m && !JobBlocked(j)));
     bool EndJob(Measurement m, long now, string reason)
     {
         m = m.Finish(now);
@@ -115,10 +178,15 @@ public partial class Dashboard
                 Id = Guid.NewGuid().ToString("N")
             };
         prefs.Spot = m;
-        return prefs.ArchiveJob(JobSnapshot(m, reason, now));
+        var version = CurrentJobVersion;
+        var saved = JobSnapshot(m, reason, now);
+        if (!prefs.ArchiveJob(saved))
+            return false;
+        if (jobVersion == version && !saved.Incomplete)
+            verifiedJobs.Add(m.Id);
+        return true;
     }
     bool jobsChecked;
-    long jobRefreshAt;
     void SyncJobs()
     {
         if (!ready)
@@ -143,25 +211,7 @@ public partial class Dashboard
                 };
                 changed = true;
             }
-            // The first scan may finish before the first authenticated poll.
-            if (m.Account == 0)
-            {
-                var links = accounts.Matches(m.Window);
-                if (links.Count == 1 && links[0].Automatic)
-                {
-                    prefs.Spot = m = m with
-                    {
-                        Account = links[0].Owner
-                    };
-                    int i = prefs.Jobs.FindIndex(j => j.Meter.Id == m.Id);
-                    if (i >= 0)
-                        prefs.Jobs[i] = prefs.Jobs[i] with
-                        {
-                            Meter = m
-                        };
-                    changed = true;
-                }
-            }
+            // A legacy timer without an owner cannot be assigned from a reset alone.
             if (!m.Running)
             {
                 if (!prefs.Jobs.Any(j => j.Meter.Id == m.Id))
@@ -182,19 +232,33 @@ public partial class Dashboard
                 }
             }
         }
-        // The final record can arrive after the stop click. Recheck recent
-        // intervals; never replace a saved total with a shorter log fragment.
-        if (now >= jobRefreshAt)
+        // A delayed marker or withdrawal can arrive at any time in retention.
+        // Rotate through bounded batches even when revisions arrive continuously.
+        var version = CurrentJobVersion;
+        if (version != jobVersion || awaitJobScan <= book.ScannedAt)
         {
-            jobRefreshAt = now + 4;
-            foreach (var archived in prefs.Jobs.Where(j => j.Meter.End >= now - 600).ToList())
+            awaitJobScan = long.MaxValue;
+            jobVersion = version;
+            verifiedJobs.Clear();
+            jobRemaining = prefs.Jobs.Count;
+        }
+        int batch = Math.Min(32, Math.Min(jobRemaining, prefs.Jobs.Count));
+        for (int i = 0; i < batch; i++)
+        {
+            jobCursor %= prefs.Jobs.Count;
+            var archived = prefs.Jobs[jobCursor];
+            var updated = archived.Reconcile(JobSnapshot(archived.Meter, archived.Reason, now));
+            if (version != CurrentJobVersion)
+                break;
+            if (archived != updated)
             {
-                if (JobConflict(archived.Meter))
-                    continue;
-                var updated = JobSnapshot(archived.Meter, archived.Reason, now);
-                if (updated.Values.Calls > archived.Values.Calls || archived.Incomplete && !updated.Incomplete)
-                    changed |= prefs.ArchiveJob(updated);
+                prefs.Jobs[jobCursor] = updated;
+                changed = true;
             }
+            if (!updated.Incomplete)
+                verifiedJobs.Add(updated.Meter.Id);
+            jobCursor++;
+            jobRemaining--;
         }
         if (changed)
             Save();
@@ -207,7 +271,7 @@ public partial class Dashboard
             Notify(T("本轮记录对应多个账号，暂时无法分账号计量", "This cycle overlaps multiple accounts. Tracking is unavailable."));
             return;
         }
-        if (q == null || !ready)
+        if (q == null || !ready || !CanTrack(q))
         {
             Notify(T("请先同步当前账号与本机数据", "Sync the active account and local usage first."));
             return;
@@ -240,13 +304,16 @@ public partial class Dashboard
         ResetSearch();
         Go(0);
     }
+    bool CanTrack(Limit? q) => q != null && accountId > 0 && !accountOverlap && !offline && !fallback &&
+        q.Reset > Now + 1 && !JobConflict(new Measurement(Now + 1, 0, q.Plan, q.Reset, q.Minutes, accountId));
     void StopMeasurement()
     {
         if (CurrentMeasurement is not { Running: true } m)
             return;
         EndJob(m, Now, "已停止");
         if (Save())
-            Notify(T("已归档，可在计量历史中查看和对比", "Saved. Open task history to view or compare."));
+            Notify(prefs.Jobs.Any(j => j.Meter == prefs.Spot && !JobBlocked(j)) ? T("已归档，可在计量历史中查看和对比", "Saved. Open task history to view or compare.") :
+                T("已归档，待核验后可对比", "Saved. Comparison awaits verification."));
         nextScan = 0;
         Sidebar();
         Render(true);
@@ -254,7 +321,8 @@ public partial class Dashboard
     void MeasureToolbar()
     {
         var m = CurrentMeasurement;
-        var text = m == null ? T("原计量周期已变更", "Cycle changed") : (m.Running ? T("计量中", "Running") : T("已停止", "Stopped")) + "  ·  " + m.Elapsed(Now);
+        var text = m == null ? T("原计量周期已变更", "Cycle changed") : (m.Running ? T("计量中", "Running") :
+            JobExportReady ? T("已停止", "Stopped") : T("待核验", "Pending")) + "  ·  " + m.Elapsed(Now);
         string span = m == null ? T("原任务请在计量历史中查看", "See task history") : JobSpan(m);
         measureDuration = Txt(text, 13, Purple, true);
         var lines = Tip(Stack(measureDuration, Txt(string.IsNullOrWhiteSpace(m?.Label) ? span : m.Label, 11.5, Sub)),

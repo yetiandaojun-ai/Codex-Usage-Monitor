@@ -2,11 +2,11 @@
 
 [简体中文](README.md) · [Quick start](QUICKSTART.md) · [Installation](docs/installation.md) · [Privacy](docs/privacy.md) · [Contributing](CONTRIBUTING.md)
 
-**[Download portable](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v3.2.1/CodexUsageMonitor-3.2.1-win-x64-portable.zip)** · [Download lite](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v3.2.1/CodexUsageMonitor-3.2.1-win-x64-lite.zip) · [SHA-256](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v3.2.1/SHA256SUMS) · [Release notes](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.2.1)
-
 A Windows desktop dashboard for Codex. See quota remaining, inspect which projects use the most tokens, and compare estimated API costs across tasks. **Independent community software.** Switch between English and Simplified Chinese at first launch or in settings.
 
-**3.2.1** · Windows x64 · .NET 8 WPF · [MIT](LICENSE)
+**3.3.0 local release candidate** · Windows x64 · .NET 8 WPF · [MIT](LICENSE)
+
+This guide describes the unpublished 3.3.0 build. See the [latest public release](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/latest) for available downloads and checksums. Read the [upgrade notes](CHANGELOG.md) before importing existing data.
 
 ![Dashboard with a quota gauge, time series, cost breakdown and synthetic usage](docs/images/overview-en.png)
 
@@ -22,10 +22,10 @@ The demo generates 11 quota periods, 352 sessions and 10,648 requests in memory.
 
 | Package | When to use it |
 | --- | --- |
-| [`CodexUsageMonitor-3.2.1-win-x64-portable.zip`](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v3.2.1/CodexUsageMonitor-3.2.1-win-x64-portable.zip) | Includes the runtime. Start here on a new PC. |
-| [`CodexUsageMonitor-3.2.1-win-x64-lite.zip`](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v3.2.1/CodexUsageMonitor-3.2.1-win-x64-lite.zip) | Smaller download for PCs with the x64 .NET 8 Desktop Runtime. |
+| `…-win-x64-portable.zip` | Includes the runtime. Start here on a new PC. |
+| `…-win-x64-lite.zip` | Smaller download for PCs with the x64 .NET 8 Desktop Runtime. |
 
-Source checkouts do not include binaries. Both archives and their SHA-256 checksums can be built locally.
+The source ZIP requires a build. Press **F5** in a local profile to reread plain and compressed logs from the beginning. Large profiles can take a while.
 
 ## Make the dashboard yours
 
@@ -38,11 +38,12 @@ Sign-in startup and online exchange rates are off by default. The demo leaves Wi
 
 ## What the numbers mean
 
-- **Quota** comes from the signed-in Codex client. The other account cards show their last observed state. The app never switches accounts or spends reset credits.
+- **Quota** comes from the signed-in Codex client and can include usage on other devices. A short window can run out while the weekly balance is positive. When identity is uncertain, confirmed accounts keep their last known readings. The app never switches accounts or spends reset credits.
+- **Attribution** uses deduplicated responses. Conflicting periods pause affected account totals and exports. Resolve the conflict and reopen the view if a save is cancelled.
 - **Token totals** include cached reads. Net tokens remove cached input. Reasoning is already part of model output. Filter by day, cycle, session, model, speed or project.
-- **API equivalents** use the editable [rate card](src/rates.json). They are estimates of comparable API usage. Subscription charges and account limits can follow different rules.
+- **API equivalents** use the editable [rate card](src/rates.json) and exclude unpriced requests. Speed multipliers on the rate card cannot tell you how much subscription quota you spent.
 - **Forecasts** use recent observed changes. Select a 15-minute, one-hour or three-hour window. Sparse data, other devices and changes in workload can affect the estimate.
-- **Reports** compare projects, speed tiers and named tasks. Monthly summaries can outlast the rolling request history. You can enter actual subscription spending to compare it with the API equivalent.
+- **Reports** compare projects, speed tiers and named tasks. Request history spans 30 days. Monthly summaries retain up to 24 calendar months in the archive’s time zone. You can enter actual subscription spending to compare it with the API equivalent.
 
 [Multiple accounts](docs/images/accounts.png) · [Quota history](docs/images/monitor.png) · [Project costs](docs/images/projects.png) · [Monthly report](docs/images/monthly.png) · [Task comparison](docs/images/jobs.png)
 
@@ -58,7 +59,9 @@ Press **Ctrl + M** to toggle the floating window. Choose a live view, a single l
 
 ## Local data and permissions
 
-The first-run dialog shows which Codex executable was detected. Choose **Use local data** (启用本机数据) to connect. The monitor reads local usage events and asks the installed CLI for account information and rate limits. **The CLI can use the network.** Session titles are opt-in. Usage exports can reveal activity patterns even without names. Review [data handling](docs/privacy.md) before sharing anything.
+Review the data folder on first launch. Each `CODEX_HOME` has its own consent, settings, account ledger and reports. Import a previous profile only if all its records belong to this folder. The index is rebuilt from available logs.
+
+**Local history only** reads and indexes logs without launching Codex. For **Connect and sync**, also confirm the full path to a trusted `codex.exe`. If it moves, review the new path under **General → Connection settings**. **The CLI can use the network.** Session titles are opt-in. Review [data handling](docs/privacy.md) before sharing anything.
 
 The app targets native Windows x64 installations of Codex. CLI responses and log formats may vary across versions. Check [troubleshooting](docs/installation.md) if you see missing records.
 
@@ -69,9 +72,8 @@ On Windows x64 with PowerShell 7 and the .NET SDK selected by [global.json](glob
 ```powershell
 pwsh -NoProfile -File ./scripts/build.ps1
 pwsh -NoProfile -File ./scripts/test.ps1 -NoBuild -IncludePreview
-pwsh -NoProfile -File ./scripts/package.ps1
 ```
 
-Package restore and auditing can use NuGet. The test executable uses synthetic inputs. A desktop session is needed for WPF previews. The ZIPs appear under `artifacts/release/`. See [CONTRIBUTING](CONTRIBUTING.md) for the test contract and how to reproduce the build.
+Restore and auditing can contact NuGet. Add `-Offline` for a cached build. The tests use synthetic inputs. WPF previews need a desktop session. Packaging from a clean, locally tagged checkout produces source, portable and lite ZIPs plus `SHA256SUMS`. See [CONTRIBUTING](CONTRIBUTING.md) for the test and packaging commands.
 
 [Changes](CHANGELOG.md) · [Security reporting](SECURITY.md) · [Third-party notices](THIRD-PARTY-NOTICES.txt)

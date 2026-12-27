@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
+using System.Text.Json;
 
 namespace UsageDesk;
 
@@ -64,11 +66,164 @@ internal static class MonthTests
             edge.Months.Last().Calls == 1, "local midnight, delayed quota and future request");
         store.Update(all, rates, second + 86501);
         Check(store.Months.First() == jan && store.Months.Last() == dec, "idempotent refresh");
-        store.Update(new() { b, c, e, f }, rates, first + Journal.HistorySeconds + 120);
-        Check(store.Months.First() == jan && store.Months.Last() == dec, "rolling cutoff and partial reload");
+        store.Update(new() { b, c, d, e, f }, rates, first + Journal.HistorySeconds + 120);
+        Check(store.Months.First() == jan && store.Months.Last() == (dec with
+        {
+            Partial = true
+        }),
+            "rolling cutoff preserves the whole oldest day and flags it for review");
         store.Update(new(), rates, At(2028, 12, 1, 1));
         Check(store.Months.Count == 1 && store.Months[0] == jan, "24 months including the current month");
         store.Update(new(), rates, At(2029, 1, 1, 1));
         Check(store.Months.Count == 0 && store.Readings(jan.Month).Count == 0, "retention expiry");
+
+        // Exercise the real scan, conflict resolution, cache, on-disk migration and reload.
+        var root = Directory.CreateTempSubdirectory("UsageDesk-months-");
+        try
+        {
+            var sessions = root.CreateSubdirectory("sessions").FullName;
+            var path = Path.Combine(root.FullName, "months.json");
+            var raw = Path.Combine(sessions, "raw.jsonl");
+            var other = Path.Combine(sessions, "conflict.jsonl");
+            long now = midnight + 600;
+            string Line(long ts, string type, object payload) => JsonSerializer.Serialize(new
+            {
+                timestamp = DateTimeOffset.FromUnixTimeSeconds(ts),
+                type,
+                payload
+            }) + "\n";
+            string Meter(long ts, int percent, string plan = "pro") => Line(ts, "event_msg", new
+            {
+                type = "token_count",
+                rate_limits = new
+                {
+                    limit_id = "codex",
+                    plan_type = plan,
+                    primary = new
+                    {
+                        used_percent = percent,
+                        window_minutes = 10080,
+                        resets_at = reset + (plan == "pro" ? 0 : 1400)
+                    }
+                }
+            });
+            string Usage(string id, long ts, string plan = "pro") => Line(ts, "token_usage_record", new
+            {
+                thread_id = "synthetic-thread",
+                response_id = id,
+                model = "test",
+                usage = new
+                {
+                    input_tokens = 100,
+                    output_tokens = 5,
+                    total_tokens = 105
+                }
+            }) + Meter(ts + 1, 15, plan);
+            void Scan(int expected)
+            {
+                using var journal = new Journal(root.FullName, Path.Combine(root.FullName, "cache"));
+                journal.Scan(now);
+                var scan = journal.Capture(now);
+                Check(scan.Faults == 0 && scan.Rows.Count == expected, "synthetic scan " + expected);
+                var monthly = new MonthStore(path);
+                monthly.Update(scan.Rows, rates, now, scan.Readings, scan.Faults, scan.Revision);
+                var saved = new MonthStore(path);
+                var totals = Totals.Sum(scan.Rows, rates, now, 0);
+                Check(saved.Warning.Length == 0 && saved.Months.Sum(x => x.Calls) == expected &&
+                    saved.Months.Sum(x => x.Cost) == totals.Cash && saved.Months.Sum(x => x.Tokens) == totals.All,
+                    "withdrawal and recovery after restart " + expected);
+                Check(saved.Months.Single(x => x.Month == "2026-12").Days == (expected > 0 ? 1 : 0),
+                    "no active day from quota alone");
+            }
+            File.WriteAllText(raw, Usage("a", first) + Usage("b", first + 180) + Meter(first + 300, 67) + Meter(midnight + 3, 72));
+            Scan(2);
+            var reloaded = new MonthStore(path);
+            Check(reloaded.Months.Last().Used == 67 && reloaded.Months.First() is { Used: 72, Days: 0, Calls: 0, Cost: 0 },
+                "same-cycle readings without requests survive cache and month boundary");
+            var original = File.ReadAllText(path);
+            var prior = reloaded.Snapshot;
+            reloaded.Update(new(), rates, now, Array.Empty<Limit>(), 1);
+            Check(reloaded.Warning.Length > 0 && reloaded.Months.SequenceEqual(prior.Months) && File.ReadAllText(path) == original,
+                "failed scan preserves archive and warns");
+            reloaded.Update(new(), rates, now, Array.Empty<Limit>(), covered: false);
+            Check(reloaded.Warning.Length > 0 && File.ReadAllText(path) == original,
+                "a missing log root is not a complete empty scan");
+            File.WriteAllText(other, Usage("b", first + 180, "plus"));
+            Scan(1);
+            File.AppendAllText(other, Usage("a", first, "plus"));
+            Scan(0);
+            File.Delete(other);
+            Scan(2);
+            var server = MeterArchive.Open(null);
+            server.Observe(1, new(reset, 10080, 84, "pro", midnight + 5, 17));
+            reloaded.Update(new() { a }, rates, now, server.Reads.Select(r => r.Reading));
+            Check(reloaded.Readings("2027-01").Single() is { Used: 84, Cards: null } && prior.Readings("2027-01").Single().Used == 72,
+                "server observation updates its own month without mutating the previous view");
+            reloaded.Update(new() { a }, rates, now, Array.Empty<Limit>(), revision: 12);
+            reloaded.Update(new(), rates, now, Array.Empty<Limit>(), revision: 11);
+            Check(reloaded.Months.Single().Calls == 1, "an older revision cannot replace a later one");
+
+            var utc = TimeZoneInfo.Utc;
+            var east = TimeZoneInfo.FindSystemTimeZoneById("China Standard Time");
+            var instant = new DateTimeOffset(2026, 12, 31, 23, 30, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+            var one = Sample("only", instant, 12) with
+            {
+                Meter = null
+            };
+            foreach (var initial in new[] { utc, east })
+            {
+                var expected = initial == utc ? "2026-12" : "2027-01";
+                var file = Path.Combine(root.FullName, expected + ".json");
+                foreach (var local in new[] { initial, initial == utc ? east : utc, initial })
+                {
+                    var reread = new MonthStore(file, local);
+                    reread.Update(new() { one }, rates, instant + 86400);
+                    var result = reread.Months.Single();
+                    Check(result.Month == expected && result.Calls == 1 && result.Cost == .000105m &&
+                        reread.Warning.Length == 0, "archive calendar survives travel both ways");
+                }
+            }
+            var legacy = new MonthStore.Day(new(2027, 1, 1), 1, 91, 100, 5, .000105m, 0, instant, instant, new());
+            var old = JsonSerializer.Serialize(new
+            {
+                Version = 1,
+                Days = new[] { legacy }
+            });
+            var migration = Path.Combine(root.FullName, "legacy.json");
+            File.WriteAllText(migration, old);
+            new MonthStore(migration, utc).Update(new() { one }, rates, instant + 86400);
+            var migrated = new MonthStore(migration, east);
+            Check(migrated.Months.Single() is { Month: "2026-12", Calls: 1 } && migrated.Warning.Length > 0 &&
+                File.ReadAllText(migration + ".v1.bak") == old, "isolate unprovable legacy date without losing the original");
+            var broken = Path.Combine(root.FullName, "broken.json");
+            File.WriteAllText(broken, "{");
+            var damaged = new MonthStore(broken, utc);
+            damaged.Update(new() { one }, rates, instant + 86400);
+            Check(damaged.Warning.Length > 0 && damaged.Months.Single().Calls == 1 &&
+                File.ReadAllText(broken) == "{", "damaged archive remains intact");
+            var mixed = new MonthStore(null);
+            var monthEnd = At(2027, 1, 31, 11);
+            var last = Sample("last", monthEnd, 33) with
+            {
+                Meter = null
+            };
+            mixed.Update(new() { c, last }, rates, monthEnd);
+            mixed.Update(new() { last }, rates with
+            {
+                UsdCny = 8
+            }, monthEnd + 5);
+            Check(!mixed.Months.Single().MixedRates, "exchange rate is independent of archived USD prices");
+            mixed.Update(new() { last }, rates with
+            {
+                LongThreshold = 20
+            }, monthEnd + 6);
+            var report = mixed.Months.Single();
+            Check(report.MixedRates && Dashboard.MonthlySummary(report, 50m, 7.2m).Contains("7.2000 CNY"),
+                "mixed USD rates and current display conversion");
+        }
+        finally
+        {
+            root.Delete(true);
+        }
     }
 }

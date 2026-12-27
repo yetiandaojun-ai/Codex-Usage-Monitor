@@ -13,6 +13,7 @@ internal sealed record MeterRead(int Owner, Limit Reading);
 internal sealed record ResetChange(int Owner, long Time, long Prior, long Next, int? Before, int? After, bool Early, bool NewCycle);
 internal sealed class MeterArchive
 {
+    public string Generation { get; init; } = "";
     [JsonRequired] public List<MeterRead> Reads { get; set; } = new();
     [JsonIgnore]
     public bool Failed
@@ -20,18 +21,52 @@ internal sealed class MeterArchive
         get; private set;
     }
     string? path;
+    // A preview has no account ledger. Never associate numeric IDs on disk
+    // with a missing or unreadable ledger.
     public static MeterArchive Open(string? path)
     {
         if (path == null || !File.Exists(path))
+            return new();
+        try
+        {
+            return Read(path);
+        }
+        catch { return new() { Failed = true }; }
+    }
+    static MeterArchive Read(string path)
+    {
+        var a = JsonSerializer.Deserialize<MeterArchive>(File.ReadAllText(path))!;
+        if (a.Reads.Any(x => x.Owner <= 0 || x.Reading is not { Plan: not null, Stamp: > 0 and < 20000000000, Reset: > 0 and < 20000000000, Used: >= 0 and <= 100, Minutes: > 0 }))
+            throw new InvalidDataException();
+        return a;
+    }
+    public static MeterArchive Open(string? path, string generation, bool trustedLegacy = false, Func<int, bool>? validOwner = null)
+    {
+        if (string.IsNullOrWhiteSpace(generation))
             return new()
             {
+                Failed = path != null
+            };
+        if (path == null || !File.Exists(path))
+            return new()
+            {
+                Generation = generation,
                 path = path
             };
         try
         {
-            var a = JsonSerializer.Deserialize<MeterArchive>(File.ReadAllText(path))!;
-            if (a.Reads.Any(x => x.Owner <= 0 || x.Reading is not { Plan: not null, Stamp: > 0 and < 20000000000, Reset: > 0 and < 20000000000, Used: >= 0 and <= 100, Minutes: > 0 }))
-                throw new InvalidDataException();
+            var a = Read(path);
+            if (a.Generation != generation)
+            {
+                var next = new MeterArchive { Generation = generation, path = path };
+                if (trustedLegacy && a.Generation == "" && validOwner != null)
+                    next.Reads.AddRange(a.Reads.Where(x => validOwner(x.Owner)));
+                // Replace atomically and retain the original bytes for recovery.
+                string temp = path + "." + Guid.NewGuid().ToString("N") + ".new";
+                File.WriteAllText(temp, JsonSerializer.Serialize(next));
+                File.Replace(temp, path, path + ".isolated-" + Guid.NewGuid().ToString("N") + ".bak");
+                return next;
+            }
             a.path = path;
             return a;
         }
@@ -121,13 +156,13 @@ internal static class PaceMath
         return high - q.Used > 1 + 1e-9 ? q.Stamp : start;
     }
 
-    public static (double? rate, long? seconds) Slope(List<Limit> trail, Limit q, long now, int minutes)
+    public static (double? rate, long? seconds) Slope(List<Limit> trail, Limit q, long now, int minutes, long floor = 0)
     {
-        if (minutes <= 0 || q.Reset <= now || q.Stamp > now || q.Stamp < now - 600 || q.Stamp < q.Start)
+        if (minutes <= 0 || q.Reset <= now || q.Stamp > now || q.Stamp < now - 600 || q.Stamp < Math.Max(q.Start, floor))
             return (null, null);
         if (q.Left <= 0)
             return (null, 0);
-        long since = ComparableStart(trail, q, now - minutes * 60L);
+        long since = ComparableStart(trail, q, Math.Max(floor, now - minutes * 60L));
         var anchor = trail.FirstOrDefault(x => x.Stamp >= since && x.Stamp <= q.Stamp - 300 && AccountLedger.Same(x, q));
         if (anchor == null)
             return (null, null);
@@ -146,11 +181,11 @@ internal static class PaceMath
         return (rate, seconds > 0 ? seconds : null);
     }
 
-    public static (Totals totals, long seconds) Activity(IEnumerable<Entry> rows, Tariff tariff, Limit q, long now, int minutes)
+    public static (Totals totals, long seconds) Activity(IEnumerable<Entry> rows, Tariff tariff, Limit q, long now, int minutes, long floor = 0)
     {
-        long from = Math.Max(q.Start, now - minutes * 60L + 1);
+        long from = Math.Max(Math.Max(q.Start, floor), now - minutes * 60L + 1);
         var window = rows.Where(x => x.Time >= from && x.Time <= now && x.Time < q.Reset &&
-            x.Meter != null && q.Same(x.Meter)).ToList();
+            x.Meter is { } meter && meter.Stamp >= from && meter.Stamp <= now && meter.Stamp < q.Reset && q.Same(meter)).ToList();
         return (Totals.Sum(window, tariff, now, 0), Math.Max(1, now - from + 1));
     }
 
@@ -190,16 +225,17 @@ internal static class PaceMath
 }
 public partial class Dashboard
 {
-    readonly MeterArchive archive;
+    MeterArchive archive;
     List<Entry>? reportRows;
-    long reportMinute;
+    long reportMinute, reportRevision;
     List<Entry> ReportRows()
     {
         var now = Now;
-        if (reportRows == null || reportMinute != now / 60)
+        if (reportRows == null || reportMinute != now / 60 || reportRevision != book.Revision)
         {
-            reportRows = book.Windows(now).SelectMany(w => book.Collect(w, now)).Where(x => x.Time <= now && x.Time >= now - Journal.HistorySeconds)
-                .DistinctBy(x => x.Id).OrderBy(x => x.Time).ToList();
+            var snapshot = book.Capture(now);
+            reportRows = snapshot.Rows;
+            reportRevision = snapshot.Revision;
             reportMinute = now / 60;
         }
         return reportRows;
@@ -207,7 +243,6 @@ public partial class Dashboard
     readonly Dictionary<(string, int, long), (Limit source, List<Limit> curve, YieldSample whole, YieldSample recent)> samples = new();
     void DataChanged()
     {
-        reportRows = null;
         samples.Clear();
         todaySource = null;
     }
@@ -222,13 +257,13 @@ public partial class Dashboard
         SyncMonths();
         CheckSurges();
     }
-    internal static YieldSample Sample(List<Entry> rows, List<Limit> curve, Limit end, Tariff tariff, int points)
+    internal static YieldSample Sample(List<Entry> rows, List<Limit> curve, Limit end, Tariff tariff, int points, long floor = 0)
     {
-        long since = PaceMath.ComparableStart(curve, end, end.Start);
+        long since = PaceMath.ComparableStart(curve, end, Math.Max(floor, end.Start));
         var first = curve.FirstOrDefault(x => x.Stamp >= since && x.Stamp <= end.Stamp &&
             AccountLedger.Same(end, x) && x.Used >= end.Used - points) ?? end;
         double delta = end.Used - first.Used;
-        var slice = rows.Where(x => x.Time <= end.Stamp && x.Meter is { } meter && end.Same(meter) &&
+        var slice = rows.Where(x => x.Time > first.Stamp && x.Time <= end.Stamp && x.Meter is { } meter && end.Same(meter) &&
             meter.Stamp > first.Stamp && meter.Stamp <= end.Stamp).ToList();
         var totals = Totals.Sum(slice, tariff, end.Stamp, 0);
         var model = slice.GroupBy(x => x.Model).OrderByDescending(g => g.Sum(x => (long)x.Total)).FirstOrDefault()?.Key ?? "—";
@@ -240,14 +275,16 @@ public partial class Dashboard
         var key = (q.Plan, q.Minutes, q.Reset);
         if (samples.TryGetValue(key, out var stored) && stored.source == q)
             return stored;
-        var rows = book.Collect(q, Now);
+        bool current = SameView(q, Active());
+        var rows = current && currentForRows?.Reset == q.Reset && currentForRows.Same(q) ? currentRows : book.Collect(q, Now);
         var links = accounts.Matches(q);
         var trail = rows.Where(x => x.Meter != null).Select(x => x.Meter! with { Plan = q.Plan, Reset = q.Reset });
         if (links.Count == 1)
             trail = trail.Concat(archive.Reads.Where(x => x.Owner == links[0].Owner && AccountLedger.Same(q, x.Reading)).Select(x => x.Reading));
         var curve = PaceMath.Curve(trail, q);
-        var full = Sample(rows, curve, q, tariff, 100);
-        var recent = full.Delta > 15 ? Sample(rows, curve, q, tariff, 15) : full;
+        var floor = current ? surgeFloor : 0;
+        var full = Sample(rows, curve, q, tariff, 100, floor);
+        var recent = full.Delta > 15 ? Sample(rows, curve, q, tariff, 15, floor) : full;
         if (!recent.Reliable)
             recent = full;
         return samples[key] = (q, curve, full, recent);
@@ -293,14 +330,14 @@ public partial class Dashboard
         if (q == null || accountOverlap || !ready)
             return new(0, 0, null, null, null, T("等待当前账号的额度与本机记录", "Waiting for quota and local activity"));
         var s = ReadSamples(q);
-        var (t, elapsed) = PaceMath.Activity(currentRows, tariff, q, now, minutes);
-        var rate = PaceMath.Slope(s.curve, q, now, minutes);
+        var (t, elapsed) = PaceMath.Activity(currentRows, tariff, q, now, minutes, surgeFloor);
+        var rate = PaceMath.Slope(s.curve, q, now, minutes, surgeFloor);
         long? tokens = EstimateTokens(q, currentSum);
-        string hint = tokens == null ? T("至少需 8 笔请求、2 分钟和 3 个百分点的可比记录", "Needs at least 8 requests over 2 minutes and a 3-point quota change") : T($"按最近 {s.recent.Delta:0.#} 个百分点内的本机用量估算", $"Based on local usage during the last {s.recent.Delta:0.#} percentage points of quota use");
+        string hint = tokens == null ? T("需至少 8 笔请求及对应快照都在观察期内，持续 2 分钟且额度变化达 3 个百分点", "Needs 8 requests and their readings within the same interval, spanning 2 minutes and a 3-point change") : T($"按最近 {s.recent.Delta:0.#} 个百分点内的本机用量估算", $"Based on local usage during the last {s.recent.Delta:0.#} percentage points of quota use");
         if (tokens != null && s.recent.Delta < 10)
             hint += T("，样本较少", ", with limited data");
         if (elapsed < minutes * 60L)
-            hint += T($"。本轮仅经过 {elapsed} 秒，速度按实际时长折算", $". Rates use {elapsed} elapsed seconds in this new cycle");
+            hint += T($"。本次连续观察 {elapsed} 秒，速度按实际时长折算", $". Rates use {elapsed} seconds of continuous observation");
         if (t.Unpriced > 0)
             hint += t.Calls == t.Unpriced ? T("。本时段请求均未定价", ". No requests in this range have prices") :
                 T("。* 未计入缺少价格的请求", ". * Excludes unpriced requests");

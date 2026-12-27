@@ -12,7 +12,7 @@ body:
     attributes:
       label: 版本与运行环境 · Version and environment
       description: 助手版本、发行包类型和 Windows 版本。Include your build type and Windows version.
-      placeholder: 3.2.1 / portable / Windows 11 x64
+      placeholder: 3.3.0 / portable / Windows 11 x64
     validations:
       required: true
   - type: dropdown

@@ -96,7 +96,7 @@ internal static class HistoryTests
             zip.Write(Encoding.UTF8.GetBytes(Meta() + Add(now - 100, "one", current) + Add(now - 20, "three", current)));
         void Baseline(Journal j)
         {
-            j.Scan(now);
+            j.ScanUpdates(now);
             var wins = j.Windows(now);
             Check(j.Faults == 0 && wins.Count == 5, "scope");
             Check(wins[0].Reset == next && wins[0].Plan == "pro", "latest");
@@ -112,13 +112,14 @@ internal static class HistoryTests
             Check(j.Collect(previous, now).Count == 1 && j.Collect(oldest, now).Count == 1, "history");
             Check(j.Collect(outside, now).Count == 0, "expiry");
         }
-        Baseline(new Journal(root, cache));
+        using (var initial = new Journal(root, cache))
+            Baseline(initial);
         foreach (var path in Directory.EnumerateFiles(cache, "*.json"))
         {
             var content = File.ReadAllText(path);
             Check(!content.Contains(thread) && !content.Contains(folder), "no raw identifiers");
         }
-        var book = new Journal(root, cache);
+        using var book = new Journal(root, cache);
         Baseline(book);
         File.AppendAllText(raw, Record(now - 4, "pending"));
         book.Scan(now);
@@ -207,7 +208,7 @@ internal static class HistoryTests
         foreach (var file in Directory.EnumerateFiles(cacheDir, "*.json"))
             File.WriteAllText(file, "{\"Rows\":[null],\"Offset\":12}");
         using var repaired = new Journal(conflicts, cacheDir);
-        repaired.Scan(now);
+        repaired.ScanUpdates(now);
         Check(repaired.Faults == 0 && repaired.Collect(current, now).Count == 1, "damaged cache is rebuilt");
         File.WriteAllText(Path.Combine(overlap, "one.jsonl"), Meta() + Add(now - 70, "rotation", current));
         repaired.Scan(now);
@@ -237,7 +238,7 @@ internal static class HistoryTests
         Check(edgeBook.Collect(current, now).Count == 2, "same basename in two folders plus compressed mirror");
         using (var warm = new Journal(edges, edgeCache))
         {
-            warm.Scan(now);
+            warm.ScanUpdates(now);
             Check(warm.Collect(current, now).Count == 2 && warm.Collect(current, now).All(r => r.Project == folder),
                 "BOM metadata survives a warm restore");
         }
@@ -264,8 +265,8 @@ internal static class HistoryTests
         edgeBook.ScanUpdates(now + 21);
         Check(edgeBook.Collect(current, now + 21).Count == 6 && edgeBook.LocalLimit?.Used == 46, "future record matures without file changes");
 
-        // A live reset between two historical anchors must replace the same
-        // period as Collect selects, preserving both disjoint sets of requests.
+        // A live reset between two historical anchors must preserve the raw
+        // evidence used for account ownership and both disjoint sets of requests.
         var later = current with
         {
             Reset = current.Reset + 46
@@ -279,7 +280,9 @@ internal static class HistoryTests
         };
         var windows = edgeBook.Windows(now + 22, drifted);
         var combined = windows.SelectMany(w => edgeBook.Collect(w, now + 22)).ToList();
-        Check(windows.Count == 2 && combined.Count == 7 && combined.Select(r => r.Id).Distinct().Count() == 7,
+        Check(windows.Count == 2 && windows.SequenceEqual(edgeBook.Windows(now + 22)) &&
+            edgeBook.Canonical(drifted)?.Reset == current.Reset && edgeBook.Canonical(other) == null &&
+            combined.Count == 7 && combined.Select(r => r.Id).Distinct().Count() == 7,
             "nearest live period preserves adjacent quota");
 
         var errors = Path.Combine(right, "malformed.jsonl");
@@ -343,6 +346,124 @@ internal static class HistoryTests
         Check(Limit.Read(badLimit.RootElement.At("payload").At("rate_limits"), now) == null,
             "oversized duration cannot wrap into a valid plan");
 
+        // F03 / L2. The middle bin is within 30 seconds of both outer bins.
+        // A physical mirror must not give it four votes instead of two.
+        var mirrors = Path.Combine(root, "mirrors");
+        var live = Directory.CreateDirectory(Path.Combine(mirrors, "sessions")).FullName;
+        var stored = Directory.CreateDirectory(Path.Combine(mirrors, "archived_sessions")).FullName;
+        var mirrorCache = Path.Combine(mirrors, "cache");
+        foreach (var (name, shift, count) in new[] { ("outer", 50, 3), ("middle", 25, 2), ("base", 0, 3) })
+        {
+            var rows = new StringBuilder();
+            for (int i = 0; i < count; i++)
+                rows.Append(Add(now - 130 + i * 12, name + i, current with
+                {
+                    Reset = next + shift
+                }));
+            File.WriteAllText(Path.Combine(live, name + ".jsonl"), rows.ToString());
+        }
+        using var mirrored = new Journal(mirrors, mirrorCache);
+        mirrored.ScanUpdates(now);
+        string[] PeriodIds(Journal journal) => journal.Windows(now).OrderBy(q => q.Reset)
+            .Select(q => q.Reset + "/" + string.Join(",", journal.Collect(q, now).Select(r => r.Id))).ToArray();
+        var before = PeriodIds(mirrored);
+        Check(before.Length == 2 && mirrored.Collect(current with
+        {
+            Reset = next + 50
+        }, now).Count == 3 &&
+            mirrored.Capture(now).Rows.Count == 8, "two distinct anchor populations");
+        string copy = Path.Combine(stored, "middle.jsonl.zst");
+        using (var dest = File.Create(copy))
+        using (var zip = new ZstdSharp.CompressionStream(dest))
+            zip.Write(File.ReadAllBytes(Path.Combine(live, "middle.jsonl")));
+        mirrored.Scan(now);
+        Check(PeriodIds(mirrored).SequenceEqual(before) && mirrored.Readings(now).Count == 8, "mirror has no vote");
+        using (var warm = new Journal(mirrors, mirrorCache))
+        {
+            warm.ScanUpdates(now);
+            Check(PeriodIds(warm).SequenceEqual(before), "warm cache with a mirror");
+        }
+        File.Delete(copy);
+        File.Move(Path.Combine(live, "base.jsonl"), Path.Combine(stored, "moved.jsonl"));
+        mirrored.Scan(now);
+        Check(PeriodIds(mirrored).SequenceEqual(before), "removing a mirror and moving a log preserve each ID set");
 
+        // F03 / L4. The third request belongs to the observed late reset even
+        // though it falls outside the canonical reset's 10-second allowance.
+        var boundary = Path.Combine(root, "boundary");
+        var trace = Path.Combine(Directory.CreateDirectory(Path.Combine(boundary, "sessions")).FullName, "drift.jsonl");
+        var first = current with
+        {
+            Reset = now - 100
+        };
+        var second = current with
+        {
+            Reset = now - 80
+        };
+        File.WriteAllText(trace, Add(now - 200, "early", first) + Add(now - 180, "middle", first) + Add(now - 85, "late", second));
+        using var drift = new Journal(boundary, Path.Combine(boundary, "cache"));
+        drift.Scan(now);
+        Check(drift.Windows(now).Single().Reset == first.Reset && drift.Collect(first, now).Count == 3 &&
+            drift.Collect(first, now).SequenceEqual(drift.Collect(second, now)) && drift.Uncertain == 0,
+            "equivalent anchors return the same three responses");
+        Check(drift.CollectRange(second, now, now - 180, now - 85).Single().Id == Json.Hash("middle"),
+            "task selection uses an explicit half-open interval");
+        File.AppendAllText(trace, Add(now - 190, "conflict", first with
+        {
+            Reset = first.Reset - 20
+        }) +
+            Add(now - 190, "conflict", second));
+        drift.Scan(now);
+        Check(drift.Collect(first, now).Count == 3 && drift.CountUnknown(now - 200, now) == 1,
+            "incompatible claims remain unresolved even when both fit the winning reset");
+
+        // F12 / L3. Rewrite a row outside each sampled block, then append. Even
+        // if polling has already accepted the new size, F5 must replay the prefix.
+        var rewrite = Path.Combine(root, "rewrite");
+        var pathToLog = Path.Combine(Directory.CreateDirectory(Path.Combine(rewrite, "sessions")).FullName, "edit.jsonl");
+        var rewriteCache = Path.Combine(rewrite, "cache");
+        string noise = Line("response_item", now - 200, new
+        {
+            text = new string('x', 5400)
+        });
+        string usage = Add(now - 80, "row-a", current);
+        string original = noise + usage + noise + noise + noise;
+        File.WriteAllText(pathToLog, original);
+        using var edited = new Journal(rewrite, rewriteCache);
+        edited.ScanUpdates(now);
+        string corrected = original.Replace("\"input_tokens\":566", "\"input_tokens\":966")
+            .Replace("\"total_tokens\":586", "\"total_tokens\":986");
+        File.WriteAllText(pathToLog, corrected + Add(now - 40, "row-b", current));
+        edited.ScanUpdates(now + 30);
+        Check(edited.Collect(current, now + 30).Count == 2, "polling consumed the append before F5");
+        edited.Scan(now + 30);
+        long revision = edited.Revision;
+        Check(!edited.Scan(now + 30) && edited.Revision == revision, "a repeated deep scan is stable");
+        using (var clean = new Journal(rewrite, Path.Combine(rewrite, "clean")))
+        {
+            clean.ScanUpdates(now + 30);
+            Check(edited.Collect(current, now + 30).SequenceEqual(clean.Collect(current, now + 30)) &&
+                edited.Collect(current, now + 30).Sum(r => r.Total) == 1572 && edited.Faults == 0,
+                "deep scan repairs a previously accepted prefix");
+        }
+        // F13. An independent reading changes the snapshot without adding a request.
+        File.AppendAllText(pathToLog, Meter(now + 31, current with
+        {
+            Used = 67
+        }));
+        edited.ScanUpdates(now + 60);
+        var captured = edited.Capture(now + 60);
+        Check(captured.Revision > revision && captured.Faults == 0 && captured.Readings.Last().Used == 67 &&
+            captured.Rows.Count == 2 && captured.Rows.All(r => r.Meter?.Used == 42), "independent meter event");
+        long future = now + Journal.HistorySeconds + 100;
+        edited.Scan(future);
+        Check(edited.Readings(future).Count == 0 && edited.Windows(future).Count == 0, "expired readings and requests");
+        using var rewound = new Journal(rewrite, rewriteCache);
+        rewound.ScanUpdates(now + 60);
+        edited.ScanUpdates(now + 60);
+        Check(rewound.Readings(now + 60).SequenceEqual(captured.Readings) &&
+            rewound.Collect(current, now + 60).SequenceEqual(captured.Rows) &&
+            edited.Readings(now + 60).SequenceEqual(captured.Readings) && edited.Collect(current, now + 60).Count == 2,
+            "a clock rollback restores expired rows in memory and across startup");
     }
 }

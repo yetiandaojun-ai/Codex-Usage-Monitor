@@ -167,6 +167,16 @@ public partial class Dashboard
         foreach (var q in filtered.Skip(historyPage * 8).Take(8))
         {
             bool current = SameView(q, Active());
+            if (accounts.Conflict(q))
+            {
+                if (index++ > 0)
+                    list.Children.Add(Divider());
+                var title = Col(spec, Txt(PlanLabel(q.Plan), 12.5, Sub), Txt(DateLabel(q.Reset), 12, Sub), Txt(DateLabel(q.Stamp), 12, Sub), End(Txt(T("归属冲突", "Conflict"), 12, Warm, true)), End(Txt("—", 12, Sub)), End(Txt("—", 12, Sub)), new Grid());
+                var message = Tip(title, T("匹配到多个账号，无法分配本机用量，详情及导出暂不可用。", "Ambiguous owner. Details and export are unavailable."));
+                message.Height = 54;
+                list.Children.Add(Pad(message, 6, 0, 6));
+                continue;
+            }
             string id = $"{q.Plan}-{q.Minutes}-{q.Reset}";
             if (!historyStats.TryGetValue(id, out var m) || current)
             {
@@ -218,6 +228,9 @@ public partial class Dashboard
         (page != 1 ? "" : inspect != null ? T(" · 单个会话", " · Single session") : query != "" || filter != 0 || focusGroup != null || zoomStart != null ? T(" · 会话筛选结果", " · Filtered sessions") : T(" · 会话汇总", " · Session summary"));
     void CopyStats()
     {
+        var ticket = PrepareExport();
+        if (ticket == null || !ConfirmExport(ticket))
+            return;
         if (viewing == null && page != 5 || !ready || exportList.Count == 0)
         {
             Notify(T("所选范围暂无用量", "No usage in this range"));
@@ -245,10 +258,13 @@ public partial class Dashboard
             Notify(T("此范围内没有可导出的记录", "No records to export in this range"));
             return;
         }
-        var snapshot = exportList.ToArray();
-        var prices = tariff;
-        var file = new SaveFileDialog { Title = T("导出当前筛选的匿名数据", "Export filtered requests"), Filter = T("CSV 表格|*.csv", "CSV file|*.csv"), FileName = T("Codex用量-", "CodexUsage-") + DateTime.Now.ToString("yyyyMMdd-HHmmss", US) };
-        if (file.ShowDialog(this) != true)
+        var ticket = PrepareExport();
+        if (ticket == null)
+            return;
+        var snapshot = ticket.Rows;
+        var prices = ticket.Prices;
+        var file = new SaveFileDialog { Title = T("导出匿名明细 · ", "Export anonymous requests · ") + ExportTarget(), Filter = T("CSV 表格|*.csv", "CSV file|*.csv"), FileName = T("Codex用量-", "CodexUsage-") + DateTime.Now.ToString("yyyyMMdd-HHmmss", US) };
+        if (file.ShowDialog(this) != true || !ConfirmExport(ticket))
             return;
         try
         {

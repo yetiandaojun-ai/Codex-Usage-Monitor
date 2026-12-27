@@ -35,12 +35,12 @@ internal static class AccountRange
 
 public partial class Dashboard
 {
-    readonly AccountLedger accounts;
+    AccountLedger accounts;
     int accountId, accountScope, pendingPage;
     int? accountFocus;
     bool accountOverlap, returnAccounts;
     double accountsY, accountListY;
-    string ActiveAccountLabel() => Active() == null ? "" : accounts.Find(accountId)?.Name ?? T("当前账号", "Current account");
+    string ActiveAccountLabel() => Active() == null ? "" : loginUnverified || accountId == 0 ? T("身份待确认", "Unverified") : accounts.Find(accountId)?.Name ?? T("当前账号", "Current account");
     string ViewAccountLabel()
     {
         if (picked == null)

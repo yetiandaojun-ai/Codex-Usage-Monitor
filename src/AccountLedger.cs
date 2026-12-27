@@ -25,11 +25,22 @@ sealed record AccountProfile(int Id, string? Identity, [property: JsonPropertyNa
 }
 sealed record AccountLink(int Owner, Limit Snapshot, bool Automatic);
 sealed record AccountPeriod(Limit Window, AccountProfile? Owner, bool Automatic, bool Conflict = false);
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+sealed record UnverifiedPeriod(string Plan, int Minutes, long Reset, long Stamp)
+{
+    public Limit Anchor() => new(Reset, Minutes, 0, Plan, Stamp);
+}
 sealed class AccountLedger
 {
     [JsonRequired] public string Salt { get; set; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
-    public List<AccountProfile> People { get; set; } = new();
-    public List<AccountLink> Links { get; set; } = new();
+    [JsonRequired] public List<AccountProfile> People { get; set; } = new();
+    [JsonRequired] public List<AccountLink> Links { get; set; } = new();
+    // Optional in v3.2 ledgers. Retain only the cycle key and observation time.
+    public List<UnverifiedPeriod> Unconfirmed { get; set; } = new();
+    // Existing ledgers already carry a random salt. Restoring the file must
+    // restore its generation without rewriting it or disclosing the salt.
+    [JsonIgnore] public string Generation => IsAvailable ? Json.Hash("account-ledger|" + Salt) : "";
+    [JsonIgnore] public bool IsAvailable => !invalid;
     [JsonIgnore]
     public long Revision
     {
@@ -42,47 +53,89 @@ sealed class AccountLedger
     }
     string? file;
     bool invalid;
+    bool stored;
     public static AccountLedger Load(string? path)
     {
-        if (path == null || !File.Exists(path))
-            return new()
-            {
-                file = path
-            };
+        if (path == null)
+            return new();
         try
         {
             var data = JsonSerializer.Deserialize<AccountLedger>(File.ReadAllText(path))!;
             if (string.IsNullOrWhiteSpace(data.Salt) || data.People.Any(x => x.Id is < 1 or >= int.MaxValue - 1 || x.AutoNumber is <= 0 || string.IsNullOrWhiteSpace(x.Label)) ||
                 data.People.Where(p => p.Identity != null).GroupBy(p => p.Identity).Any(g => g.Count() > 1) ||
+                data.Unconfirmed.Any(x => x.Plan == null || x.Minutes is <= 0 or > 527040 ||
+                    x.Reset is <= 0 or > 20000000000 || x.Stamp is <= 0 or > 20000000000) ||
                data.People.Select(x => x.Id).Distinct().Count() != data.People.Count ||
                data.Links.Any(l => !data.People.Any(p => p.Id == l.Owner) || l.Snapshot.Plan == null || l.Snapshot.Minutes <= 0 ||
                    l.Snapshot.Reset <= 0 || l.Snapshot.Reset > 20000000000 || l.Snapshot.Stamp <= 0 || l.Snapshot.Stamp > 20000000000 ||
                    l.Snapshot.Used is < 0 or > 100))
                 throw new InvalidDataException();
             data.file = path;
+            data.stored = true;
             return data;
         }
+        catch (FileNotFoundException) { return new() { file = path }; }
+        catch (DirectoryNotFoundException) { return new() { file = path }; }
         catch { return new() { invalid = true, SaveFailed = true }; }
     }
     bool Save()
     {
+        map = null;
         Revision++;
+        return Write(false);
+    }
+    // An empty ledger needs a durable generation before other files may
+    // refer to it. A racing creator's ledger must never be overwritten.
+    public bool EnsureStored() => Write(true);
+    bool Write(bool ensureOnly)
+    {
         if (invalid)
             return false;
         if (file == null)
             return true;
+        string pending = file + "." + Guid.NewGuid().ToString("N") + ".new";
         try
         {
-            File.WriteAllText(file + ".new", JsonSerializer.Serialize(this));
-            File.Move(file + ".new", file, true);
+            bool exists = File.Exists(file);
+            if (exists)
+            {
+                var disk = Load(file);
+                if (!disk.IsAvailable || disk.Generation != Generation)
+                {
+                    invalid = SaveFailed = true;
+                    return false;
+                }
+                stored = true;
+                if (ensureOnly)
+                    return true;
+            }
+            else if (stored && !ensureOnly)
+            {
+                // The ledger was removed while running. Do not silently
+                // recreate it with the previous generation's accounts.
+                invalid = SaveFailed = true;
+                return false;
+            }
+            using (var stream = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                JsonSerializer.Serialize(stream, this);
+            File.Move(pending, file, exists && !ensureOnly);
+            stored = true;
             SaveFailed = false;
             return true;
         }
         catch { SaveFailed = true; return false; }
+        finally
+        {
+            try
+            {
+                File.Delete(pending);
+            }
+            catch { }
+        }
     }
     public static string? Fingerprint(string? email, string salt) => string.IsNullOrWhiteSpace(email) ? null :
         Json.Hash(salt + "|" + email.Trim().ToLowerInvariant());
-    public static bool Same(Limit a, Limit b) => a.Plan == b.Plan && a.Same(b);
+    public static bool Same(Limit a, Limit b) => string.Equals(a.Plan, b.Plan, StringComparison.OrdinalIgnoreCase) && a.Same(b);
     public AccountProfile? Find(int id) => People.FirstOrDefault(p => p.Id == id);
     int NextId => People.Select(p => p.Id).DefaultIfEmpty().Max() + 1;
     public static int NameLength(string name) => new StringInfo(name.Trim()).LengthInTextElements;
@@ -108,7 +161,7 @@ sealed class AccountLedger
     public bool Rename(int id, string name)
     {
         var n = People.FindIndex(p => p.Id == id);
-        if (n < 0 || !NameAvailable(name, id))
+        if (invalid || n < 0 || !NameAvailable(name, id))
             return false;
         People[n] = People[n] with
         {
@@ -118,22 +171,121 @@ sealed class AccountLedger
         Save();
         return true;
     }
-    public List<AccountLink> Matches(Limit q) => Links.Where(x => Same(x.Snapshot, q)).ToList();
-    public bool Conflict(Limit q)
+    Limit[] rawWindows = Array.Empty<Limit>();
+    Limit? anonymous;
+    IEnumerable<Limit> Unknown
     {
-        var links = Matches(q);
-        // A client can drift from a shared anchor toward one side of the
-        // matching tolerance. Never use that drift to resolve an overlap.
-        return links.Select(l => l.Owner).Distinct().Skip(1).Any() ||
-            links.Any(a => Links.Any(b => a.Owner != b.Owner && Same(a.Snapshot, b.Snapshot)));
+        get
+        {
+            foreach (var marker in Unconfirmed)
+                yield return marker.Anchor();
+            if (anonymous != null)
+                yield return anonymous;
+        }
     }
+    long? asOf;
+    WindowMap? map;
+    WindowMap Bound => map ??= new(Links, rawWindows, Unknown, asOf);
+    static bool Visible(Limit q, long? now) => now == null ||
+        (q.Stamp >= now.Value - Journal.HistorySeconds && q.Stamp <= now.Value);
+
+    // Bind the journal anchors before the display substitutes a live reset.
+    // Replace the whole view so a removed or expired bridge cannot linger.
+    public void BindWindows(IEnumerable<Limit> raw, Limit? anonymous, long? now = null)
+    {
+        var next = raw.ToArray();
+        bool changed = this.anonymous != anonymous || !rawWindows.SequenceEqual(next);
+        if (asOf == now && !changed)
+            return;
+        if (changed || Links.Any(l => Visible(l.Snapshot, asOf) != Visible(l.Snapshot, now)) ||
+            Unknown.Concat(next).Any(q => Visible(q, asOf) != Visible(q, now)))
+            Revision++;
+        rawWindows = next;
+        this.anonymous = anonymous;
+        asOf = now;
+        map = null;
+        // A scan can reveal a shared anchor after the anonymous poll.
+        // Never create an account file for an anonymous user with no links.
+        if (!invalid && anonymous is { } q && Visible(q, now) &&
+            Bound.Resolve(q).Links.Any(l => Visible(l.Snapshot, q.Stamp)) &&
+            !Unconfirmed.Any(x => x.Reset == q.Reset && x.Stamp >= q.Stamp && Same(x.Anchor(), q)))
+        {
+            Unconfirmed.RemoveAll(x => x.Stamp < q.Stamp - Journal.HistorySeconds ||
+                x.Reset == q.Reset && Same(x.Anchor(), q));
+            Unconfirmed.Add(new(q.Plan, q.Minutes, q.Reset, q.Stamp));
+            Save();
+        }
+    }
+    sealed class Resolution
+    {
+        public readonly List<AccountLink> Links = new();
+        public bool Anonymous;
+        public bool Conflict => Links.Count != 0 && (Anonymous || Links.Any(x => x.Owner != Links[0].Owner));
+    }
+    // Reset tolerance is not transitive. Propagate uncertainty along observed
+    // overlaps, but never infer ownership beyond a direct match.
+    sealed class WindowMap
+    {
+        readonly Dictionary<(string, int, long), Resolution> index = new();
+        readonly Limit[] anchors;
+        public readonly List<AccountLink> Links;
+        static (string, int, long) Key(Limit q) => (q.Plan.ToLowerInvariant(), q.Minutes, q.Reset);
+        public WindowMap(IEnumerable<AccountLink> links, IEnumerable<Limit> raw, IEnumerable<Limit> anonymous, long? now)
+        {
+            Links = links.Where(l => Visible(l.Snapshot, now)).ToList();
+            var unknown = anonymous.Where(q => Visible(q, now)).ToList();
+            anchors = raw.Where(q => Visible(q, now)).Concat(Links.Select(l => l.Snapshot)).Concat(unknown)
+                .DistinctBy(Key).OrderBy(q => q.Plan, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(q => q.Minutes).ThenBy(q => q.Reset).ToArray();
+            // Adjacent compatible anchors share the same conflict decision.
+            for (int i = 0; i < anchors.Length; i++)
+            {
+                var q = anchors[i];
+                index[Key(q)] = i > 0 && Same(anchors[i - 1], q) ? index[Key(anchors[i - 1])] : new();
+            }
+            foreach (var link in Links)
+                index[Key(link.Snapshot)].Links.Add(link);
+            foreach (var q in unknown)
+                index[Key(q)].Anonymous = true;
+        }
+        public Resolution Resolve(Limit q)
+        {
+            if (index.TryGetValue(Key(q), out var exact))
+                return exact;
+            // A measurement or live reading may itself span two groups.
+            var result = new Resolution();
+            foreach (var group in anchors.Where(a => Same(a, q)).Select(a => index[Key(a)]).Distinct())
+            {
+                result.Links.AddRange(group.Links);
+                result.Anonymous |= group.Anonymous;
+            }
+            return result;
+        }
+    }
+    public List<AccountLink> Matches(Limit q)
+    {
+        var result = Bound.Resolve(q);
+        if (result.Anonymous)
+            return new();
+        return result.Conflict ? result.Links.ToList() : result.Links.Where(l => Same(l.Snapshot, q)).ToList();
+    }
+    public bool Conflict(Limit q) => Bound.Resolve(q).Conflict;
     public int Observe(string? identity, Limit q)
     {
-        if (string.IsNullOrEmpty(identity))
+        if (invalid)
+            return 0;
+        bool unidentified = string.IsNullOrWhiteSpace(identity);
+        bool removed = !unidentified && Unconfirmed.RemoveAll(x => x.Stamp < q.Stamp - Journal.HistorySeconds ||
+            x.Stamp <= q.Stamp && Same(x.Anchor(), q)) > 0;
+        if (removed)
+            map = null;
+        if (unidentified || anonymous != null || asOf < q.Stamp)
+            BindWindows(rawWindows, unidentified ? q : null, asOf is long at ? Math.Max(at, q.Stamp) : null);
+        if (unidentified)
             return 0;
         var account = People.FirstOrDefault(p => p.Identity == identity);
-        var links = Matches(q);
-        if (account == null && links.Count == 1 && !links[0].Automatic && Find(links[0].Owner) is { Identity: null } local)
+        var links = Links.Where(l => Same(l.Snapshot, q) && l.Snapshot.Stamp >= q.Stamp - Journal.HistorySeconds).ToList();
+        if (account == null && links.Count == 1 && !links[0].Automatic && !Conflict(q) && Find(links[0].Owner) is { Identity: null } local)
         {
             account = local with
             {
@@ -144,7 +296,11 @@ sealed class AccountLedger
         account ??= Add(identity, null);
         var prev = links.FirstOrDefault(l => l.Owner == account.Id && l.Automatic);
         if (prev != null && prev.Snapshot.Stamp > q.Stamp)
+        {
+            if (removed)
+                Save();
             return account.Id;
+        }
         Links.RemoveAll(x => Same(x.Snapshot, q) && (!x.Automatic || x.Owner == account.Id));
         Links.Add(new(account.Id, q with
         {
@@ -154,13 +310,14 @@ sealed class AccountLedger
         Links.RemoveAll(l => l.Snapshot.Stamp < q.Stamp - Journal.HistorySeconds);
         Prune();
         Save();
-        return account.Id;
+        return invalid ? 0 : account.Id;
     }
     void Prune() => People.RemoveAll(p => p.Identity == null && !Links.Any(l => l.Owner == p.Id));
     // A manual link can be changed or cleared; a server observation is protected.
     public bool Assign(Limit q, int id, string? create = null)
     {
-        if (Matches(q).Any(x => x.Automatic))
+        var resolution = Bound.Resolve(q);
+        if (invalid || !Visible(q, asOf) || resolution.Anonymous || resolution.Conflict || resolution.Links.Any(x => x.Automatic))
             return false;
         if (create != null)
         {
@@ -170,7 +327,7 @@ sealed class AccountLedger
         }
         else if (id != 0 && Find(id) == null)
             return false;
-        Links.RemoveAll(x => Same(x.Snapshot, q));
+        Links.RemoveAll(x => !x.Automatic && Same(x.Snapshot, q));
         if (id != 0)
             Links.Add(new(id, q with
             {
@@ -183,21 +340,22 @@ sealed class AccountLedger
     public List<AccountPeriod> Periods(IEnumerable<Limit> local, long now)
     {
         var result = new List<AccountPeriod>();
-        long oldest = now - Journal.HistorySeconds;
-        var candidates = local.Where(q => q.Stamp >= oldest && q.Stamp <= now)
+        var candidates = local.Where(q => Visible(q, now))
             .GroupBy(q => (q.Plan, q.Minutes, q.Reset)).Select(g => g.MaxBy(q => q.Stamp)!).ToList();
-        foreach (var link in Links.Where(l => l.Snapshot.Stamp >= oldest && l.Snapshot.Stamp <= now))
+        var view = new WindowMap(Links, rawWindows.Concat(candidates), Unknown, now);
+        foreach (var link in view.Links)
             if (!candidates.Any(w => Same(w, link.Snapshot)))
                 candidates.Add(link.Snapshot);
         foreach (var q in candidates)
         {
-            var links = Matches(q).Where(l => l.Snapshot.Stamp <= now && l.Snapshot.Stamp >= oldest).ToList();
+            var resolution = view.Resolve(q);
+            bool ambiguous = resolution.Conflict;
+            var links = ambiguous ? resolution.Links : resolution.Links.Where(l => Same(l.Snapshot, q)).ToList();
             if (links.Count == 0)
             {
                 result.Add(new(q, null, false));
                 continue;
             }
-            bool ambiguous = Conflict(q);
             foreach (var group in links.GroupBy(l => l.Owner))
             {
                 var l = group.MaxBy(x => x.Snapshot.Stamp)!;

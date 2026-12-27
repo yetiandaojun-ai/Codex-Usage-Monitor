@@ -103,8 +103,27 @@ internal static class ForecastTests
         var part = Dashboard.Sample(correctedRows, correction, q, prices, 100);
         Check(part.Since == now - 180 && part.Calls == 6 && part.Delta == 4 && !part.Reliable,
             "efficiency counts requests strictly after the newer baseline");
+        var delayed = Enumerable.Range(1, 8).Select(i => Row(now - 130 - i) with
+        {
+            Meter = q with
+            {
+                Used = 32,
+                Stamp = now - 100
+            }
+        }).ToList();
+        var shortTrail = new List<Limit> { q with { Used = 32, Stamp = now - 120 }, q };
+        var sample = Dashboard.Sample(delayed, shortTrail, q, prices, 15);
+        Check(sample.Calls == 0 && !sample.Reliable && PaceMath.Remaining(q, sample, now) == null,
+            "a delayed reading cannot move requests into the observed interval");
+        var matched = delayed.Select((x, i) => x with { Time = now - 110 + i }).ToList();
+        Check(Dashboard.Sample(matched, shortTrail, q, prices, 15).Reliable, "aligned interval");
+        Check(!Dashboard.Sample(matched, shortTrail, q, prices, 15, now - 90).Reliable, "relearn after switching back");
+        Check(PaceMath.Activity(delayed, prices, q, now, 15, now - 120).totals.Calls == 0, "activity respects switch boundary");
+        var lateMeter = matched.Select(x => x with { Meter = q with { Stamp = now + 1 } }).ToList();
+        Check(PaceMath.Activity(lateMeter, prices, q, now, 15).totals.Calls == 0 &&
+            Dashboard.Sample(lateMeter, shortTrail, q, prices, 15).Calls == 0, "future snapshots excluded");
         var file = Path.Combine(temp, "meter-history.json");
-        var history = MeterArchive.Open(file);
+        var history = MeterArchive.Open(file, "first");
         history.Observe(0, q);
         history.Observe(1, t0);
         history.Observe(1, t0);
@@ -127,7 +146,7 @@ internal static class ForecastTests
             Used = 1,
             Cards = null
         });
-        var stored = MeterArchive.Open(file);
+        var stored = MeterArchive.Open(file, "first");
         var timeline = stored.Timeline(1, now + 40);
         Check(!stored.Failed && timeline.Count == 1 && timeline[0] is { Early: true, Before: 2, After: 1 }, "detect two independent changes");
         Check(!stored.Timeline(2, now + 40).Any(), "owner isolation");
@@ -139,6 +158,32 @@ internal static class ForecastTests
             Cards = 1
         });
         Check(stored.Timeline(1, now + 604810).First() is { Early: false, NewCycle: true }, "normal rollover");
+        var original = File.ReadAllText(file);
+        var unavailable = MeterArchive.Open(file, "");
+        unavailable.Observe(1, q);
+        Check(unavailable.Failed && File.ReadAllText(file) == original, "missing generation leaves history untouched");
+        var rebuilt = MeterArchive.Open(file, "second", true, _ => true);
+        Check(!rebuilt.Failed && rebuilt.Reads.Count == 0 &&
+            Directory.EnumerateFiles(temp, "meter-history.json.isolated-*.bak").Any(x => File.ReadAllText(x) == original),
+            "generation mismatch isolates and backs up the original, even when legacy import is enabled");
+        rebuilt.Observe(1, q);
+        Check(MeterArchive.Open(file, "second").Reads.Count == 1, "new ledger starts fresh");
+        var legacy = Path.Combine(temp, "legacy-meter-history.json");
+        string raw = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            stored.Reads
+        });
+        File.WriteAllText(legacy, raw);
+        Check(MeterArchive.Open(legacy, "second").Reads.Count == 0 && Directory.EnumerateFiles(temp,
+            "legacy-meter-history.json.isolated-*.bak").Any(x => File.ReadAllText(x) == raw), "unmarked legacy archive isolated");
+        File.WriteAllText(legacy, raw);
+        var migrated = MeterArchive.Open(legacy, "second", true, id => id == 2);
+        Check(!migrated.Failed && migrated.Reads.Count == 1 && MeterArchive.Open(legacy, "second").Reads.Single().Owner == 2,
+            "explicit legacy import only keeps validated owners");
+        File.WriteAllText(legacy, "{");
+        var invalid = MeterArchive.Open(legacy, "second");
+        invalid.Observe(1, q);
+        Check(invalid.Failed && File.ReadAllText(legacy) == "{", "corrupt archive preserved");
         var variant = MeterArchive.Open(null);
         variant.Observe(1, t0);
         variant.Observe(1, q with

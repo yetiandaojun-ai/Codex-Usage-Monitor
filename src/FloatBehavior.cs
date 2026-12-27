@@ -82,10 +82,18 @@ internal static class FloatRules
             return FloatEdge.Bottom;
         return FloatEdge.None;
     }
-    internal static bool Fullscreen(DRect window, DRect monitor) =>
-        window.Left <= monitor.Left + 1 && window.Top <= monitor.Top + 1 &&
-        window.Right >= monitor.Right - 1 && window.Bottom >= monitor.Bottom - 1 &&
-        window.Width <= monitor.Width + 40 && window.Height <= monitor.Height + 40;
+    internal static bool Fullscreen(DRect window, DRect client, DRect monitor, int style)
+    {
+        // A maximized frame can overshoot the screen while its client fills
+        // a taskbar-free monitor. Check both rectangles in screen coordinates.
+        const int captionOrBorder = 0x00C00000, thickFrame = 0x00040000, maximized = 0x01000000;
+        if ((style & (captionOrBorder | thickFrame | maximized)) != 0 || monitor.Width <= 0 || monitor.Height <= 0)
+            return false;
+        bool Matches(DRect r) => r.Width > 0 && r.Height > 0 &&
+            Math.Abs((long)r.Left - monitor.Left) <= 1 && Math.Abs((long)r.Top - monitor.Top) <= 1 &&
+            Math.Abs((long)r.Right - monitor.Right) <= 1 && Math.Abs((long)r.Bottom - monitor.Bottom) <= 1;
+        return Matches(window) && Matches(client);
+    }
 }
 
 internal static class FloatNative
@@ -96,8 +104,15 @@ internal static class FloatNative
     {
         public int Left, Top, Right, Bottom;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ScreenPoint
+    {
+        public int X, Y;
+    }
     [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] internal static extern bool GetWindowRect(IntPtr handle, out Bounds rect);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr handle, out Bounds rect);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr handle, ref ScreenPoint point);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr handle, StringBuilder name, int count);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] internal static extern int GetStyle(IntPtr handle, int field);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)] internal static extern int SetStyle(IntPtr handle, int field, int value);
@@ -108,10 +123,17 @@ internal static class FloatNative
     internal static bool Covered(IntPtr owner)
     {
         var foreground = GetForegroundWindow();
-        if (foreground == IntPtr.Zero || foreground == owner || !GetWindowRect(foreground, out var r))
+        if (foreground == IntPtr.Zero || foreground == owner || !GetWindowRect(foreground, out var r) ||
+            !GetClientRect(foreground, out var c))
+            return false;
+        var origin = new ScreenPoint();
+        const int windowStyle = -16;
+        int style = GetStyle(foreground, windowStyle);
+        if (style == 0 || !ClientToScreen(foreground, ref origin))
             return false;
         var monitor = Forms.Screen.FromHandle(owner).Bounds;
-        if (!FloatRules.Fullscreen(DRect.FromLTRB(r.Left, r.Top, r.Right, r.Bottom), monitor))
+        var client = new DRect(origin.X, origin.Y, c.Right - c.Left, c.Bottom - c.Top);
+        if (!FloatRules.Fullscreen(DRect.FromLTRB(r.Left, r.Top, r.Right, r.Bottom), client, monitor, style))
             return false;
         var kind = new StringBuilder(128);
         if (GetClassName(foreground, kind, kind.Capacity) == 0)

@@ -42,12 +42,26 @@ record Limit(long Reset, int Minutes, double Used, string Plan, long Stamp, int?
     [JsonIgnore] public long Start => Reset - Minutes * 60L;
     public bool Same(Limit? q) => q != null && q.Minutes == Minutes && Math.Abs(q.Reset - Reset) <= 30 &&
         (q.Plan == "" || Plan == "" || q.Plan.Equals(Plan, StringComparison.OrdinalIgnoreCase));
-    public static Limit? Read(JsonElement x, long ts, bool live = false, int? cards = null)
+    public static Limit? Read(JsonElement x, long ts, bool live = false, int? cards = null) =>
+        Preferred(ReadWindows(x, ts, live, cards));
+    internal static Limit? Preferred(IEnumerable<Limit> windows)
     {
-        var id = x.Str(live ? "limitId" : "limit_id");
-        if (!string.IsNullOrEmpty(id) && id != "codex")
-            return null;
         Limit? found = null;
+        foreach (var window in windows)
+            if (found == null || window.Minutes == 10080 || (found.Minutes != 10080 && window.Minutes > found.Minutes))
+                found = window;
+        return found;
+    }
+    public static List<Limit> ReadWindows(JsonElement x, long ts, bool live = false, int? cards = null)
+    {
+        var windows = new List<Limit>(2);
+        var id = x.At(live ? "limitId" : "limit_id");
+        var plan = x.At(live ? "planType" : "plan_type");
+        if (id.ValueKind is not (JsonValueKind.String or JsonValueKind.Null or JsonValueKind.Undefined) ||
+            (id.ValueKind == JsonValueKind.String && id.GetString() is not ("" or "codex")) ||
+            plan.ValueKind is not (JsonValueKind.String or JsonValueKind.Null or JsonValueKind.Undefined))
+            return windows;
+        string name = plan.ValueKind == JsonValueKind.String ? plan.GetString()!.Trim().ToLowerInvariant() : "";
         foreach (var key in new[] { "primary", "secondary" })
         {
             var a = x.At(key);
@@ -58,11 +72,12 @@ record Limit(long Reset, int Minutes, double Used, string Plan, long Stamp, int?
                 continue;
             if (!v.TryGetDouble(out double used) || !double.IsFinite(used) || used < 0 || used > 100)
                 continue;
-            var next = new Limit(reset, (int)minutes, used, (x.Str(live ? "planType" : "plan_type") ?? "").Trim().ToLowerInvariant(), ts, cards);
-            if (found == null || minutes == 10080 || (found.Minutes != 10080 && minutes > found.Minutes))
-                found = next;
+            // Validate against observation time, not today's clock when replaying history.
+            var next = new Limit(reset, (int)minutes, used, name, ts, cards);
+            if (ts >= next.Start - 30 && ts < next.Reset)
+                windows.Add(next);
         }
-        return found;
+        return windows;
     }
 }
 
@@ -149,7 +164,7 @@ record Tariff(string Date, decimal UsdCny, int LongThreshold, Dictionary<string,
     }
     public Charge? Estimate(Entry x)
     {
-        if (string.IsNullOrEmpty(x.Model) || !Models.TryGetValue(x.Model, out var rate))
+        if (string.IsNullOrEmpty(x.Model) || x.Model == "unknown" || !Models.TryGetValue(x.Model, out var rate))
             return null;
         if (x.Cache < 0 || x.Write < 0 || (long)x.Cache + x.Write > x.Input || x.Output < 0 || x.Reason < 0 || x.Reason > x.Output)
             return null;
@@ -173,6 +188,10 @@ record Entry(string Id, long Time, string Model, string Tier, string Effort, int
 }
 class Segment
 {
+    public long HistoryStart
+    {
+        get; set;
+    }
     public long Offset
     {
         get; set;
@@ -196,6 +215,7 @@ class Segment
     {
         var work = (Segment)MemberwiseClone();
         work.Rows = new List<Entry>(Rows);
+        work.Readings = new List<Limit>(Readings);
         return work;
     }
     public string Tier { get; set; } = "";
@@ -210,6 +230,8 @@ class Segment
         get; set;
     }
     public List<Entry> Rows { get; set; } = new();
+    // One preferred window per observation, including snapshots with no new usage.
+    public List<Limit> Readings { get; set; } = new();
     public Limit? Last
     {
         get; set;
@@ -245,11 +267,13 @@ class Segment
     {
         if (line.StartsWith("\uFEFF"u8))
             line = line[3..];
-        if (line.Length > 1024 * 1024 || line[..Math.Min(210, line.Length)].IndexOf("\"session_meta\""u8) < 0)
+        if (line.Length > 1024 * 1024)
             return;
         try
         {
             using var doc = JsonDocument.Parse(line.ToArray());
+            if (doc.RootElement.Str("type") != "session_meta")
+                return;
             var p = doc.RootElement.At("payload");
             if (p.Str("id") is { Length: > 0 } id)
                 SessionKey = Json.Hash(id);
@@ -270,64 +294,130 @@ class Segment
         }
         catch (JsonException) { }
     }
+
+    // Follow direct properties only. Common response items and chat messages can
+    // stop at their discriminator without copying or parsing the large text body.
+    static bool FindProperty(ref Utf8JsonReader reader, ReadOnlySpan<byte> name)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject)
+            return false;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            bool found = reader.ValueTextEquals(name);
+            if (!reader.Read())
+                return false;
+            if (found)
+                return true;
+            reader.Skip();
+        }
+        return false;
+    }
+    enum LogEvent
+    {
+        Ignore, Metadata, Context, Settings, Usage, Meter
+    }
+    static LogEvent Identify(ReadOnlySpan<byte> line)
+    {
+        var reader = new Utf8JsonReader(line);
+        if (!reader.Read() || !FindProperty(ref reader, "type"u8) || reader.TokenType != JsonTokenType.String)
+            return LogEvent.Ignore;
+        if (reader.ValueTextEquals("token_usage_record"u8))
+            return LogEvent.Usage;
+        if (reader.ValueTextEquals("turn_context"u8))
+            return LogEvent.Context;
+        if (reader.ValueTextEquals("session_meta"u8))
+            return LogEvent.Metadata;
+        if (!reader.ValueTextEquals("event_msg"u8))
+            return LogEvent.Ignore;
+        // The payload may precede the outer type.
+        reader = new Utf8JsonReader(line);
+        reader.Read();
+        if (!FindProperty(ref reader, "payload"u8) || !FindProperty(ref reader, "type"u8) || reader.TokenType != JsonTokenType.String)
+            return LogEvent.Ignore;
+        if (reader.ValueTextEquals("token_count"u8))
+            return LogEvent.Meter;
+        return reader.ValueTextEquals("thread_settings_applied"u8) ? LogEvent.Settings : LogEvent.Ignore;
+    }
+
+    (string Model, string Tier) PricingFields(JsonElement p)
+    {
+        bool invalid = false;
+        string Field(string key, string fallback)
+        {
+            var value = p.At(key);
+            // Older clients also emit null for an unset override.
+            if (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+                return fallback;
+            if (value.ValueKind == JsonValueKind.String && value.GetString() is { } text && !string.IsNullOrWhiteSpace(text))
+                return text;
+            invalid = true;
+            return "unknown";
+        }
+        var model = Field("model", Model);
+        var tier = Field("service_tier", Tier);
+        if (invalid)
+            Invalid++;
+        return (model, tier);
+    }
+
     public void ReadLine(ReadOnlySpan<byte> line, string source, long pos, long oldest)
     {
         if (pos == 0 && line.StartsWith("\uFEFF"u8))
             line = line[3..];
-        var head = line[..Math.Min(line.Length, 210)];
-        bool usage = head.IndexOf("\"token_usage_record\""u8) >= 0;
-        bool meter = head.IndexOf("\"token_count\""u8) >= 0;
-        bool setup = head.IndexOf("\"thread_settings_applied\""u8) >= 0;
-        bool context = head.IndexOf("\"turn_context\""u8) >= 0;
-        if (!usage && !meter && !setup && !context)
-        {
-            if (pos == 0)
-                Metadata(line);
+        if (line.Trim(" \t\r\n"u8).IsEmpty)
             return;
-        }
         try
         {
+            var kind = Identify(line);
+            if (kind == LogEvent.Ignore)
+                return;
+            if (kind == LogEvent.Metadata)
+            {
+                if (pos == 0)
+                    Metadata(line);
+                return;
+            }
+            // Even a missing, expired or malformed snapshot ends the pending batch.
+            // The next account's meter must never claim these requests on a later scan.
+            int pendingStart = Pending;
+            if (kind == LogEvent.Meter)
+                Pending = Rows.Count;
             using var doc = JsonDocument.Parse(line.ToArray());
             var r = doc.RootElement;
             var p = r.At("payload");
-            string? type = p.Str("type");
-            if (context && r.Str("type") == "turn_context")
+            if (kind == LogEvent.Context)
             {
-                if (p.At("service_tier").ValueKind != JsonValueKind.Undefined)
-                    Tier = p.Str("service_tier") ?? "";
+                (Model, Tier) = PricingFields(p);
                 Effort = p.Str("effort") ?? Effort;
-                Model = p.Str("model") ?? Model;
                 return;
             }
-            if (setup && type == "thread_settings_applied")
+            if (kind == LogEvent.Settings)
             {
                 var s = p.At("thread_settings");
-                if (s.At("service_tier").ValueKind != JsonValueKind.Undefined)
-                    Tier = s.Str("service_tier") ?? "";
+                (Model, Tier) = PricingFields(s);
                 if (s.At("reasoning_effort").ValueKind != JsonValueKind.Undefined)
                     Effort = s.Str("reasoning_effort") ?? "";
-                Model = s.Str("model") ?? Model;
                 return;
             }
             long ts = r.At("timestamp").GetDateTimeOffset().ToUnixTimeSeconds();
             if (ts < oldest)
                 return;
-            if (meter && type == "token_count")
+            if (kind == LogEvent.Meter)
             {
                 var q = Limit.Read(p.At("rate_limits"), ts);
                 if (q == null)
                     return;
                 Last = q;
+                Readings.Add(q);
                 // A completion is generally written just before its quota snapshot.
-                for (int j = Pending; j < Rows.Count; j++)
+                for (int j = pendingStart; j < Rows.Count; j++)
                     if (Math.Abs(ts - Rows[j].Time) <= 180)
                         Rows[j] = Rows[j] with
                         {
                             Meter = q
                         };
-                Pending = Rows.Count;
             }
-            else if (usage && r.Str("type") == "token_usage_record")
+            else if (kind == LogEvent.Usage)
             {
                 var u = p.At("usage");
                 // Older clients omit optional counters. A present but malformed
@@ -359,13 +449,13 @@ class Segment
                 int n = (int)input, c = (int)cached, w = (int)writes, o = (int)output, re = (int)reasoning;
                 var id = p.Str("response_id");
                 var session = p.Str("thread_id") is { Length: > 0 } tid ? Json.Hash(tid) : SessionKey;
-                var model = p.Str("model") ?? (Model.Length == 0 ? "unknown" : Model);
+                var (model, tier) = PricingFields(p);
                 // Preserve repeated identical lines at distinct offsets while
                 // distinguishing unrelated files sharing a basename and offset.
                 string key = string.IsNullOrWhiteSpace(id)
                     ? Json.Hash(source + "-" + pos + "-" + session + "-" + Convert.ToHexString(SHA256.HashData(line)))
                     : Json.Hash(id);
-                Rows.Add(new Entry(key, ts, model, p.Str("service_tier") ?? Tier, Effort, n, c, w, o, re, null, Agent)
+                Rows.Add(new Entry(key, ts, model.Length == 0 ? "unknown" : model, tier, Effort, n, c, w, o, re, null, Agent)
                 {
                     SessionKey = string.IsNullOrEmpty(session) ? source : session,
                     Project = this.Project

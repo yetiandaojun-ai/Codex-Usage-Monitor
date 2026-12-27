@@ -19,6 +19,27 @@ sealed partial class Preferences
     }
 }
 
+internal static class MiniLimits
+{
+    // Once blocked, the last exhausted window to reset governs availability.
+    internal static Limit? Tightest(IEnumerable<Limit> limits, long now)
+    {
+        Limit? found = null;
+        foreach (var q in limits)
+            if (q.Reset > now && (found == null || q.Left < found.Left ||
+                q.Left == found.Left && (q.Left == 0 ? q.Reset > found.Reset : q.Reset < found.Reset)))
+                found = q;
+        return found;
+    }
+    internal static string Scope(Limit q) => q.Minutes switch
+    {
+        10080 => T("周", "Week"),
+        _ when q.Minutes % 1440 == 0 => T($"{q.Minutes / 1440}天", $"{q.Minutes / 1440}d"),
+        _ when q.Minutes % 60 == 0 => T($"{q.Minutes / 60}小时", $"{q.Minutes / 60}h"),
+        _ => T($"{q.Minutes}分", $"{q.Minutes}m")
+    };
+}
+
 public partial class Dashboard
 {
     const string MiniMuted = "#BCD0EB", MiniAccent = "#71E5CF", MiniBand = "#72102038";
@@ -46,7 +67,8 @@ public partial class Dashboard
     TextBlock miniAggregate = null!, miniSource = null!, miniPages = null!, miniEmpty = null!;
     Button miniAccountLink = null!, miniSmallLink = null!, miniSizeButton = null!, miniPinButton = null!, miniRefresh = null!, miniCloseButton = null!, miniPrev = null!, miniNext = null!;
     FrameworkElement miniSmallTimer = null!, miniReset = null!, miniTokenBlock = null!, miniCostBlock = null!, miniRateBlock = null!, miniForecastBlock = null!, miniPagination = null!, miniStatusGroup = null!;
-    RadioButton miniMeter = null!;
+    RadioButton miniMeter = null!, miniCycle = null!;
+    Limit? miniDisplayed;
     Ellipse miniIndicator = null!, miniSmallDot = null!;
     bool? miniPinned;
     readonly List<MiniLine> miniSlots = new();
@@ -131,25 +153,42 @@ public partial class Dashboard
         rail.Height = height;
         return Mid(rail);
     }
-    void UpdateMiniSync()
+    void UpdateMiniSync(bool refresh = false)
     {
         if (!mini || miniLayout == null)
             return;
-        var q = Active();
+        var limits = ActiveLimits();
+        var q = MiniLimits.Tightest(limits, Now);
+        int mode = MiniMode;
         bool stale = fetchFailed || offline || q == null || accountOverlap;
         string color = getting ? "#9CD0FF" : stale ? "#FFCA87" : MiniAccent;
-        miniIndicator.Fill = miniSmallDot.Fill = B(color);
-        miniQuota.Text = offline && q != null ? T("剩余 · 快照", "Last balance") : T((q?.Period ?? "额度") + "剩余", q?.Minutes == 10080 ? "left this week" : q?.Minutes == 300 ? "left this cycle" : "remaining");
-        long stamp = live?.Stamp ?? 0;
-        miniStatus.Text = getting ? T("同步中…", "Syncing…") : fetchFailed ? T("读取失败", "Read failed") : q == null ? T("待同步", "Pending") :
-            offline ? T("上次快照", "Snapshot") : accountOverlap ? T("周期冲突", "Conflict") : !ready ? T("统计中…", "Loading…") : Clock(stamp);
-        miniStatus.Foreground = B(stale ? color : MiniMuted);
+        long stamp = q?.Stamp ?? 0;
         string message = T("额度 ", "Quota ") + DateLabel(stamp) + T("    本机 ", "    Local ") + Clock(lastCheck);
         if (offline || fetchFailed)
             message += T("\n同步异常，当前数值可能已过时。", "\nSync failed. Values may be out of date.");
+        if (refresh || miniDisplayed != q)
+        {
+            miniDisplayed = q;
+            UpdateMiniBalance(q, limits, mode);
+        }
+        if (mode == 1)
+        {
+            miniSmallDot.Fill = B(color);
+            miniSmallTime.Text = q == null ? T("待同步", "Pending") : offline ? T("上次快照", "Snapshot") : MiniSpan(q.Reset - Now);
+            miniSmallTimer.ToolTip = q == null ? message : T("预计 " + When(q.Reset) + " 重置\n", "Reset expected " + When(q.Reset) + "\n") + message;
+            return;
+        }
+        miniIndicator.Fill = B(color);
+        if (mode == 0)
+        {
+            miniQuota.Text = q == null ? T("额度剩余", "remaining") :
+                MiniLimits.Scope(q) + (offline ? T(" · 快照", " snapshot") : T("额度剩余", " left"));
+            miniTime.Text = q == null ? "—" : Duration(q.Reset - Now);
+        }
+        miniStatus.Text = getting ? T("同步中…", "Syncing…") : fetchFailed ? T("读取失败", "Read failed") : q == null ? T("待同步", "Pending") :
+            offline ? T("上次快照", "Snapshot") : accountOverlap ? T("周期冲突", "Conflict") : !ready ? T("统计中…", "Loading…") : Clock(stamp);
+        miniStatus.Foreground = B(stale ? color : MiniMuted);
         miniStatusGroup.ToolTip = message;
-        miniSmallTime.Text = q == null ? T("待同步", "Pending") : offline ? T("上次快照", "Snapshot") : MiniSpan(q.Reset - Now);
-        miniSmallTimer.ToolTip = q == null ? message : T("预计 " + When(q.Reset) + " 重置\n", "Reset expected " + When(q.Reset) + "\n") + message;
         miniRefresh.ToolTip = (getting ? T("正在同步", "Syncing") : T("刷新用量与额度   F5", "Refresh usage & quota   F5")) + "\n" + message;
         miniRefresh.IsEnabled = !getting;
         ToolTipService.SetShowOnDisabled(miniRefresh, true);
@@ -158,8 +197,6 @@ public partial class Dashboard
     {
         if (!mini)
             return;
-        var q = Active();
-        var meter = CurrentMeasurement;
         Frame.Background = B(UiStyle.Hex(UiStyle.HeroStart));
         Frame.BorderBrush = B(MiniChoiceTint);
         if (miniLayout == null)
@@ -169,16 +206,28 @@ public partial class Dashboard
         {
             Root.Children.Clear();
             Root.Children.Add(layout);
-            if (MeasuringHere && meter != null)
+            if (MeasuringHere && CurrentMeasurement != null)
                 miniRange = 2;
         }
-        clock = miniTime;
+        // The dashboard clock tracks the accounting cycle. The floating
+        // countdown must follow the same window as its percentage and bar.
+        clock = null;
         int mode = MiniMode;
         bool many = mode == 2;
         if (miniScale.ScaleX != MiniFactor)
             miniScale.ScaleX = miniScale.ScaleY = MiniFactor;
-        if (miniStage.Child != (mode == 1 ? miniSingle : miniFull))
+        bool switchView = miniStage.Child != (mode == 1 ? miniSingle : miniFull);
+        bool restoreFocus = switchView && miniStage.IsKeyboardFocusWithin;
+        if (switchView)
             miniStage.Child = mode == 1 ? miniSingle : miniFull;
+        if (restoreFocus)
+            (mode == 1 ? miniSmallLink : miniSizeButton).Focus();
+        if (mode == 1)
+        {
+            UpdateMiniSync(true);
+            return;
+        }
+        var meter = CurrentMeasurement;
         if (miniPanel.Child != (many ? miniOther : miniLive))
             miniPanel.Child = many ? miniOther : miniLive;
         if (miniRange == 2 && meter == null)
@@ -203,33 +252,59 @@ public partial class Dashboard
             MiniHint(miniPinButton, Topmost ? T("取消置顶", "Unpin") : T("置顶", "Pin"));
         }
         MiniHint(miniSizeButton, prefs.MiniCompact ? T("保持实时视图", "Keep live view open") : T("切换到单行极简模式", "Switch to compact view"));
+        UpdateMiniSync(true);
+    }
+    void UpdateMiniBalance(Limit? q, List<Limit> limits, int mode)
+    {
+        bool many = mode == 2;
         var name = q == null ? "" : ActiveAccountLabel().Replace("\r", " ").Replace("\n", " ").Trim();
         string caption = q == null ? T("Codex · 待同步", "Codex · Pending") : string.IsNullOrWhiteSpace(name) ? q.Title : name + " · " + q.Title;
+        foreach (var limit in limits)
+            caption += "\n" + MiniLimits.Scope(limit) + T($" 剩余 {limit.Left:0.#}% · 重置 ", $" {limit.Left:0.#}% left · Resets ") + When(limit.Reset);
+        string amount = q == null ? "—" : $"{q.Left:0.#}%";
+        string accent = q == null ? MiniMuted : QuotaInk(q.Left);
+        if (mode == 1)
+        {
+            miniSmallName.Text = string.IsNullOrWhiteSpace(name) ? "Codex" : name;
+            MiniHint(miniSmallLink, caption + T("\n查看各账号用量", "\nView all accounts"));
+            miniSmallValue.Text = q == null ? amount : MiniLimits.Scope(q) + " " + amount;
+            miniSmallValue.Foreground = B(accent);
+            FillMiniBar(miniSmallBar, q, accent);
+            return;
+        }
         miniUser.Text = many ? T("多账号用量", "All accounts") : q == null ? "Codex" : name;
         miniPlan.Text = many ? "" : q == null ? T(" · 待同步", " · Pending") : string.IsNullOrWhiteSpace(name) ? q.Title : " · " + q.Title;
         miniPlan.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         miniUser.MaxWidth = Math.Max(40, (English ? 141 : 128) - miniPlan.DesiredSize.Width);
-        miniSmallName.Text = string.IsNullOrWhiteSpace(name) ? "Codex" : name;
         MiniHint(miniAccountLink, many ? T("打开账号用量", "Open account usage") : caption + T("\n查看各账号用量", "\nView all accounts"));
-        MiniHint(miniSmallLink, caption + T("\n查看各账号用量", "\nView all accounts"));
-        miniAmount.FontSize = q?.Left is > 9 and < 100 && q.Left % 1 > 0 ? 26 : 29;
-        miniAmount.Text = miniSmallValue.Text = q == null ? "—" : $"{q.Left:0.#}%";
-        string accent = q == null ? MiniMuted : QuotaInk(q.Left);
-        miniAmount.Foreground = miniSmallValue.Foreground = B(accent);
-        FillMiniBar(miniProgress, q, accent);
-        FillMiniBar(miniSmallBar, q, accent);
-        miniReset.ToolTip = q == null ? T("等待同步", "Awaiting sync") : T(When(q.Reset) + " 重置", "Resets " + When(q.Reset));
         if (many)
-            FillMiniAccounts();
-        else if (mode == 0)
-            FillMiniLive(q, meter);
-        UpdateStatus();
+        {
+            FillMiniAccounts(q);
+            return;
+        }
+        var cycle = Active();
+        miniCycle.Content = limits.Count > 1 && cycle != null ? MiniLimits.Scope(cycle) : T("本轮", "Cycle");
+        MiniCycleHint(cycle);
+        miniAmount.FontSize = q?.Left is > 9 and < 100 && q.Left % 1 > 0 ? 26 : 29;
+        miniAmount.Text = amount;
+        miniAmount.Foreground = B(accent);
+        FillMiniBar(miniProgress, q, accent);
+        miniReset.ToolTip = q == null ? T("等待同步", "Awaiting sync") : T(When(q.Reset) + " 重置", "Resets " + When(q.Reset));
+        FillMiniLive(q, cycle, CurrentMeasurement);
     }
-    void FillMiniLive(Limit? q, Measurement? meter)
+    void MiniCycleHint(Limit? cycle)
+    {
+        string hint = T("当前账号本轮用量与费用", "Usage and cost this cycle");
+        if (cycle != null)
+            hint += " · " + MiniLimits.Scope(cycle);
+        miniCycle.ToolTip = hint;
+        AutomationProperties.SetName(miniCycle, hint);
+    }
+    void FillMiniLive(Limit? q, Limit? cycle, Measurement? meter)
     {
         long now = Now;
-        bool available = q != null && ready && !accountOverlap && currentForRows?.Same(q) == true;
-        Totals? sum = !available ? null : miniRange switch
+        bool available = cycle != null && ready && !accountOverlap && currentForRows?.Same(cycle) == true;
+        Totals? sum = !available || !MiniValues ? null : miniRange switch
         {
             1 => ConfirmedToday(),
             2 when meter != null => Totals.Sum(currentRows.Where(x => x.Time >= meter.Start && x.Time < meter.Until(now)).ToList(), tariff, now, 0),
@@ -254,19 +329,26 @@ public partial class Dashboard
         miniForecastBlock.Visibility = prefs.ShowMiniForecast ? Visibility.Visible : Visibility.Collapsed;
         if (!prefs.ShowMiniSpeed && !prefs.ShowMiniForecast)
             return;
-        Pace? pace = available ? CurrentPace() : null;
+        // Local token rates are accounting-cycle metrics. Never reuse its
+        // percentage slope or remaining-token forecast for a different window.
+        bool sameCycle = q?.Same(cycle) == true;
+        Pace? pace = available && (prefs.ShowMiniSpeed || sameCycle) ? CurrentPace() : null;
         miniTokenRate.Text = pace == null ? T("— Token/分", "— tokens/min") : Num(pace.TokensPerMinute) + T(" Token/分", " tokens/min");
         miniDollarRate.Text = pace == null ? T("— / 小时", "— / hr") : PaceCost(pace) + T(" / 小时", " / hr");
-        bool stale = offline || fetchFailed || pace == null;
+        bool stale = offline || fetchFailed || !sameCycle || pace == null;
         miniUsageRate.Text = !stale && pace?.QuotaPerHour is { } perHour ? T($"{perHour:0.##} 个百分点/时", $"{perHour:0.##} pp/h") : "";
         bool early = false;
-        if (q == null || stale)
+        if (q == null || offline || fetchFailed)
             miniForecast.Text = T("等待有效额度数据", "Waiting for quota data");
         else if (q.Left <= 0)
         {
-            miniForecast.Text = T("本轮额度已用完", "No quota left");
+            miniForecast.Text = MiniLimits.Scope(q) + T("额度已用完", " quota exhausted");
             early = true;
         }
+        else if (!sameCycle)
+            miniForecast.Text = T("暂无该时段的预测", "No forecast for this window");
+        else if (pace == null)
+            miniForecast.Text = T("等待有效额度数据", "Waiting for quota data");
         else if (pace?.SecondsLeft is long duration)
         {
             early = duration < q.Reset - now;
@@ -275,12 +357,31 @@ public partial class Dashboard
         else
             miniForecast.Text = pace?.QuotaPerHour == 0 ? T("近期额度持平", "Quota steady") : T("正在积累预测样本", "Collecting samples");
         miniForecast.Foreground = B(early ? "#FFCB86" : MiniAccent);
-        miniForecastBlock.ToolTip = pace == null ? T("等待同步", "Awaiting sync") :
+        miniForecastBlock.ToolTip = stale || q?.Left <= 0 || pace == null ? miniForecast.Text :
             T("右侧速度为每小时消耗的额度百分点。\n", "pp/h = percentage points of quota used per hour.\n") + pace.Hint + (pace.TokensLeft is long tokens ? T("\n预计还可用 " + Num(tokens) + " Token", "\nEst. " + Num(tokens) + " tokens left") : "");
         miniRateBlock.ToolTip = T("按本轮最近 15 分钟的本机用量折算，时段切换不影响速度。\n", "Rates cover up to 15 minutes of this cycle, independent of the selected range.\n") + pace?.Hint;
     }
     static string RemainingTokens(double count) => T("预计剩余 " + Num(count) + " Token", "Est. " + Num(count) + " tokens left");
-    void FillMiniAccounts() => DrawMiniAccounts(ResourceSlots());
+    void FillMiniAccounts(Limit? tightest)
+    {
+        var slots = ResourceSlots();
+        int index = slots.FindIndex(slot => slot.IsCurrent);
+        if (index >= 0 && tightest != null && !tightest.Same(slots[index].Period.Window))
+        {
+            // The accounting-cycle estimate cannot be spent through a tighter cap.
+            var current = slots[index];
+            slots[index] = current with
+            {
+                Period = current.Period with
+                {
+                    Window = tightest
+                },
+                TokensLeft = tightest.Left == 0 ? 0 : null,
+                ValueLeft = tightest.Left == 0 ? 0 : null
+            };
+        }
+        DrawMiniAccounts(slots);
+    }
     void DrawMiniAccounts(List<ResourceSlot> slots)
     {
         int pages = Math.Max(1, (slots.Count + MiniRows - 1) / MiniRows);
@@ -310,7 +411,7 @@ public partial class Dashboard
             string ink = slot.IsExpired ? "#91A5C1" : slot.Conflict ? "#FFCB86" : QuotaInk(q.Left);
             line.Button.Tag = slot.Person.Id;
             line.Name.Text = slot.Person.Name;
-            line.Plan.Text = PlanLabel(q.Plan);
+            line.Plan.Text = PlanLabel(q.Plan) + " · " + MiniLimits.Scope(q);
             line.Quota.Text = slot.IsExpired ? "—" : $"{q.Left:0.#}%";
             line.Quota.Foreground = B(ink);
             FillMiniBar(line.Bar, slot.IsExpired ? null : q, ink);
@@ -318,7 +419,7 @@ public partial class Dashboard
             line.Source.Text = slot.IsExpired ? T("已到期", "Expired") : slot.Conflict ? T("周期冲突", "Conflict") : slot.IsCurrent ? T("当前登录", "Signed in") : T("上次快照", "Snapshot");
             line.Source.Foreground = B(slot.IsExpired || slot.Conflict ? "#FFCB86" : slot.IsCurrent ? MiniAccent : MiniMuted);
             line.Time.Text = slot.IsCurrent ? Clock(q.Stamp) : q.Stamp.Local().ToString("MM/dd HH:mm", US);
-            MiniHint(line.Button, slot.Person.Name + " · " + PlanLabel(q.Plan) + "\n" + line.Source.Text + " " + DateLabel(q.Stamp) +
+            MiniHint(line.Button, slot.Person.Name + " · " + line.Plan.Text + "\n" + line.Source.Text + " " + DateLabel(q.Stamp) +
                 T($" · 末次已用 {q.Used:0.#}%\n预定重置 ", $" · Last recorded usage: {q.Used:0.#}%\nScheduled reset: ") + When(q.Reset) + (slot.TokensLeft is long left && !slot.Conflict && !slot.IsExpired ? T("\n预计还可用 " + Num(left) + " Token", "\nEst. " + Num(left) + " tokens left") : ""));
         }
         var known = slots.Where(x => !x.IsExpired && !x.Conflict && x.TokensLeft.HasValue).ToList();
@@ -361,7 +462,8 @@ public partial class Dashboard
         miniSmallDot = Dot(MiniAccent, 6);
         miniSmallName = Txt("", 12.5, W, true);
         miniSmallName.MaxWidth = English ? 72 : 60;
-        miniSmallLink = ButtonEl(Row(miniSmallDot, Pad(miniSmallName, 6)), ShowAccounts, T("查看账号用量", "View accounts"), Clear, 3, 4);
+        miniSmallLink = ButtonEl(Col("a *", miniSmallDot, Pad(miniSmallName, 6)), ShowAccounts, T("查看账号用量", "View accounts"), Clear, 3, 4);
+        miniSmallLink.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         miniSmallValue = Txt("", 16, MiniAccent, true);
         var rail = MiniTrack(out miniSmallBar, 5);
         miniSmallTime = Txt("", 12, MiniMuted);
@@ -369,7 +471,8 @@ public partial class Dashboard
         var grow = ButtonEl(Row(Txt(T("展开", "Expand"), 12, W, true), Pad(Icon("drop", W, 13), 4)), () => SetMiniMode(0), T("展开实时监控", "Open live view"), MiniChoiceTint, 7, 0);
         grow.Height = 28;
         var gear = MiniTool("settings", T("悬浮窗设置", "Floating window settings"), FloatSettings);
-        return Pad(Col("a a * a a", miniSmallLink, Pad(miniSmallValue, 6), Pad(rail, 9, 0, 9), miniSmallTimer,
+        var balance = new Viewbox { Child = miniSmallValue, StretchDirection = StretchDirection.DownOnly, MaxWidth = English ? 95 : 93 };
+        return Pad(Col("* a 41 a a", miniSmallLink, Pad(balance, 4), Pad(rail, 7, 0, 7), miniSmallTimer,
             Pad(Row(grow, Pad(gear, 2)), 7)), 7, 0, 4);
     }
     Grid BuildMiniLive()
@@ -378,7 +481,7 @@ public partial class Dashboard
         miniQuota = Tip(Txt("", 12.5, MiniMuted), T("拖动空白处移动悬浮窗，双击返回主窗口。", "Drag a blank area to move. Double-click to return to the dashboard."));
         miniTime = Txt("", 13, W, true);
         miniReset = Row(Icon("time", MiniMuted, 15), Pad(Txt(T("距重置", "Reset in"), 12, MiniMuted), 5, 0, 6), miniTime);
-        var headline = Col("* a", Row(miniAmount, Pad(miniQuota, 8, 5)), End(miniReset));
+        var headline = Col("* a", Col("a *", miniAmount, Pad(miniQuota, 8, 5)), End(miniReset));
         var rail = MiniTrack(out miniProgress, 6);
         FrameworkElement Metric(string key, string label, string color, out TextBlock number)
         {
@@ -461,7 +564,8 @@ public partial class Dashboard
             MiniTool("zoom", T("返回主窗口   Ctrl + M", "Return to dashboard   Ctrl + M"), ToggleMini), MiniTool("minus", T("收起到系统托盘", "Minimize to tray"), Hide), miniCloseButton);
         var top = Col("* a", miniAccountLink, tools);
         miniMeter = MiniChoice(T("计量", "Task"), T("查看本轮计量", "View tracked usage this cycle"), () => SelectMiniRange(2));
-        miniRanges = MiniChoices(Row(MiniChoice(T("本轮", "Cycle"), T("当前账号本轮用量与费用", "Usage and cost this cycle"), () => SelectMiniRange(0)),
+        miniCycle = MiniChoice(T("本轮", "Cycle"), T("当前账号本轮用量与费用", "Usage and cost this cycle"), () => SelectMiniRange(0));
+        miniRanges = MiniChoices(Row(miniCycle,
             MiniChoice(T("今日", "Today"), T("当前账号今天零时至今的用量与费用，含已归属的跨周期记录", "Today's assigned usage across cycles for this account"), () => SelectMiniRange(1)), miniMeter), T("迷你窗统计范围", "Floating window period"));
         var real = MiniChoice(T("实时", "Live"), T("当前账号的用量、速度和预测", "Current account, usage rate and forecast"), () => SetMiniMode(0));
         var many = MiniChoice(T("多账号", "Accounts"), T("查看所有已确认账号的最新快照", "Latest snapshots for all confirmed accounts"), () => SetMiniMode(2));
@@ -482,6 +586,7 @@ public partial class Dashboard
         miniStage = new Border { LayoutTransform = miniScale };
         var tint = UiStyle.Theme == "flat" ? UiStyle.HeroStart : UiStyle.Mix(UiStyle.HeroStart, UiStyle.HeroEnd, .58);
         miniLayout = new Grid { Background = Fade(UiStyle.Hex(UiStyle.HeroStart), UiStyle.Hex(tint), 24), ClipToBounds = true };
+        KeyboardNavigation.SetTabNavigation(miniLayout, KeyboardNavigationMode.Cycle);
         miniLayout.Children.Add(miniStage);
         EnableMiniDrag(miniLayout);
     }
@@ -524,6 +629,20 @@ public partial class Dashboard
             miniPage = 0;
             prefs.FloatScale = .85;
             SetMiniMode(1);
+            var savedDirty = dailyDirty;
+            var savedRange = range;
+            var savedStats = stats;
+            try
+            {
+                dailyDirty = true;
+                for (int i = 0; i < 10; i++)
+                    Render(true);
+                StateTests.Check(dailyDirty && ReferenceEquals(savedRange, range) && ReferenceEquals(savedStats, stats),
+                    "compact refresh preserves pending daily work and skips dashboard aggregation");
+                StateTests.Check(KeyboardNavigation.GetTabNavigation(miniLayout!) == KeyboardNavigationMode.Cycle &&
+                    miniSmallLink.IsTabStop, "compact keyboard navigation");
+            }
+            finally { dailyDirty = savedDirty; }
             await shot("-mini-line");
             StateTests.Check(MiniMode == 1 && Height < 46 && miniStage.Child == miniSingle && miniSmallBar.Parent is Grid track && track.ActualWidth > 12, "one-line mode");
             prefs.FloatScale = 1.25;

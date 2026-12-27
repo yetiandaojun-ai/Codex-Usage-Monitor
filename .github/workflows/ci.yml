@@ -28,6 +28,9 @@ jobs:
       - name: Check source files and documentation links
         shell: pwsh
         run: ./scripts/check-source.ps1
+      - name: Test ignored source and test backups in an isolated fixture
+        shell: pwsh
+        run: ./scripts/test-release-inputs.ps1
       - name: Restore locked dependencies and build
         shell: pwsh
         run: ./scripts/build.ps1

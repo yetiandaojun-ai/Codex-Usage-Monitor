@@ -120,7 +120,8 @@ public partial class Dashboard
             Filter = T("CSV 表格|*.csv", "CSV files|*.csv"),
             FileName = "Codex-" + ReportModes[reportMode] + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss")
         };
-        if (file.ShowDialog(this) != true)
+        var ticket = PrepareExport(true);
+        if (ticket == null || file.ShowDialog(this) != true || !ConfirmExport(ticket))
             return;
         try
         {

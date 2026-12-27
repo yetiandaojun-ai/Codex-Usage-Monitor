@@ -28,6 +28,29 @@ internal sealed record AlertMark(string Kind, string Plan, long Reset, int Minut
 }
 internal static class MonitorRules
 {
+    internal static string WindowLabel(Limit q) => WindowLabel(q.Minutes);
+    internal static string WindowLabel(int minutes) => minutes switch
+    {
+        10080 => T("周额度", "Weekly"),
+        _ when minutes % 60 == 0 => T($"{minutes / 60} 小时额度", $"{minutes / 60}-hour"),
+        _ => T($"{minutes} 分钟额度", $"{minutes}-min")
+    };
+    internal static List<Limit> Windows(Limit? main, IEnumerable<Limit> additional, long now)
+    {
+        var result = new List<Limit>(2);
+        if (main == null)
+            return result;
+        if (main.Reset > now)
+            result.Add(main);
+        foreach (var q in additional)
+        {
+            if (q.Plan != main.Plan || q.Reset <= now || q.Minutes <= 0 || q.Used is < 0 or > 100 ||
+                !double.IsFinite(q.Used) || q.Stamp > now || q.Stamp < q.Start - 30 || result.Any(x => x.Same(q)))
+                continue;
+            result.Add(q);
+        }
+        return result;
+    }
     // A snapshot without the account API is never assumed to belong to the logged-in user.
     internal static Limit? Resolve(Limit? server, Limit? log, long now)
     {
@@ -50,6 +73,13 @@ internal static class MonitorRules
             yield return new("cost", q.Plan, q.Reset, q.Minutes, day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), p.DailyBudget, account);
     }
     internal static bool Seen(Preferences prefs, AlertMark k) => prefs.Alerts.Any(item => item.Same(k));
+    internal static IEnumerable<(Limit Window, AlertMark Mark)> Pending(Preferences p, List<Limit> windows, decimal cost, DateTime day, int account)
+    {
+        for (int i = 0; i < windows.Count; i++)
+            foreach (var mark in Due(p, windows[i], i == 0 ? cost : 0, day, account))
+                if (!Seen(p, mark))
+                    yield return (windows[i], mark);
+    }
     internal static Rect Fit(Rect rect, Rect area)
     {
         double width = Math.Min(rect.Width, area.Width), height = Math.Min(rect.Height, area.Height);
@@ -59,7 +89,9 @@ internal static class MonitorRules
 }
 public partial class Dashboard
 {
-    long nextNotifyTry, renegotiateAfter;
+    List<Limit> liveWindows = new();
+    List<Limit> ActiveLimits() => MonitorRules.Windows(Active(), liveWindows, Now);
+    long nextNotifyTry;
     bool syncComplete, forceScan;
 
     long pendingVolume;
@@ -72,20 +104,21 @@ public partial class Dashboard
     void CheckWarnings()
     {
         var q = Active();
-        if (IsSample || q == null || fallback || tray == null || Now < nextNotifyTry || !ready)
+        if (IsSample || q == null || accountId <= 0 || accountOverlap || fallback || tray == null || Now < nextNotifyTry || !ready)
             return;
         var currentDay = prefs.DailyBudget > 0 ? ConfirmedToday() : null;
         var today = currentDay?.Cash ?? 0;
-        var pending = MonitorRules.Due(prefs, q, today, DateTime.Today, accountId)
-           .Where(a => !MonitorRules.Seen(prefs, a)).ToList();
+        var pending = MonitorRules.Pending(prefs, ActiveLimits(), today, DateTime.Today, accountId).ToList();
         if (pending.Count == 0)
             return;
-        var messages = pending.Select(a => a.Kind == "quota" ? T($"剩余 {q.Left:0.#}%，下次重置 {DateLabel(q.Reset)}。", $"{q.Left:0.#}% left. Resets {DateLabel(q.Reset)}.") : T($"今日 API 等值 {Cash(currentDay!)}，仅供参考。", $"Today’s estimated API cost is {Cash(currentDay!)}."));
+        var messages = pending.Select(a => a.Mark.Kind == "quota" ? MonitorRules.WindowLabel(a.Window) +
+            T($"剩余 {a.Window.Left:0.#}%，下次重置 {DateLabel(a.Window.Reset)}。", $" · {a.Window.Left:0.#}% left. Resets {DateLabel(a.Window.Reset)}.") :
+            T($"今日 API 等值 {Cash(currentDay!)}，仅供参考。", $"Today’s estimated API cost is {Cash(currentDay!)}."));
         try
         {
             tray.ShowBalloonTip(7000, "Codex · " + ActiveAccountLabel() + " · " + q.Title + T(" 用量提醒", " usage alert"), string.Join("\n", messages), Forms.ToolTipIcon.Info);
             prefs.Alerts.RemoveAll(x => x.Reset < Now - 86400 * 31);
-            prefs.Alerts.AddRange(pending);
+            prefs.Alerts.AddRange(pending.Select(x => x.Mark));
             alertError = null;
             Save();
         }
@@ -143,12 +176,17 @@ public partial class Dashboard
         if (tray == null)
             return;
         string state = fallback ? T(" · 快照", " · Cached") : "";
-        if (q != null && accountOverlap)
+        if (q == null)
         {
-            tray.Text = TrayCaption(T($"Codex · {ActiveAccountLabel()} · 剩余 {q.Left:0.#}%\n周期归属冲突", $"Codex · {ActiveAccountLabel()} · {q.Left:0.#}% left\nCycle conflict"));
+            tray.Text = HistoryOnly ? T("Codex · 仅本机历史", "Codex · Local history only") : T("Codex · 等待额度同步", "Codex · Waiting for quota");
             return;
         }
-        tray.Text = TrayCaption(q == null ? T("Codex · 等待额度同步", "Codex · Waiting for quota") : T($"Codex · {ActiveAccountLabel()} · {q.Title}   剩余 {q.Left:0.#}%{state}\n本轮 {Num(currentSum.All)} Token   {Cash(currentSum)}", $"Codex · {ActiveAccountLabel()} · {q.Title}   {q.Left:0.#}% left{state}\nCycle {Num(currentSum.All)} tokens   {Cash(currentSum)}"));
+        string details = string.Join(" · ", ActiveLimits().OrderBy(x => x.Left).Select(x => MonitorRules.WindowLabel(x) +
+            (x.Left <= 0 ? T($" 限用至 {DateLabel(x.Reset)}", $" blocked until {DateLabel(x.Reset)}") :
+                T($" 剩余 {x.Left:0.#}%", $" {x.Left:0.#}% left"))));
+        string total = accountOverlap ? T("周期归属冲突", "Cycle conflict") :
+            T($"本轮 {Num(currentSum.All)} Token   {Cash(currentSum)}", $"Cycle {Num(currentSum.All)} tokens   {Cash(currentSum)}");
+        tray.Text = TrayCaption($"Codex{state} · {details}\n{ActiveAccountLabel()} · {q.Title} · {total}");
     }
     List<Entry> currentRows = new();
     Totals currentSum = new();
@@ -156,7 +194,7 @@ public partial class Dashboard
     void SyncCurrent(bool refresh)
     {
         var q = Active();
-        if (refresh || currentForRows?.Same(q) != true || currentForRows?.Reset != q?.Reset)
+        if (refresh || (currentForRows != null || q != null) && (currentForRows?.Same(q) != true || currentForRows?.Reset != q?.Reset))
         {
             currentRows = q != null && ready && !accountOverlap ? book.Collect(q, Now) : new();
             currentSum = Totals.Sum(currentRows, tariff, Now, 0);

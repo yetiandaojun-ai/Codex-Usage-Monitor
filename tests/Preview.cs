@@ -173,7 +173,7 @@ public partial class Dashboard
             hi
         }));
         var stamp = Active()!;
-        prefs.Spot = new Measurement(Math.Max(stamp.Start, now - 3599), now + 1, stamp.Plan, stamp.Reset, stamp.Minutes);
+        prefs.Spot = new Measurement(Math.Max(stamp.Start, now - 3599), now + 1, stamp.Plan, stamp.Reset, stamp.Minutes, accountId);
         OpenMeasurement();
         Check(exportList.Count == all.Count(x => x.Time >= prefs.Spot.Start && x.Time <= now), "meter last hour replay");
         await Shot("-measure");
@@ -364,7 +364,27 @@ public partial class Dashboard
         Pin();
         Check(Topmost, "pin");
         Pin();
+        var savedLimits = liveWindows;
+        var weekly = live!;
+        var exhausted = weekly with
+        {
+            Minutes = 300,
+            Reset = Now + 1800,
+            Stamp = Now,
+            Used = 100
+        };
+        liveWindows = new() { weekly, exhausted };
+        Render(true);
+        Check(ActiveLimits().Count == 2 && Active()!.Minutes == weekly.Minutes, "two windows remain separate from accounting");
+        await Shot("-limits-hero");
+        Go(7);
+        await Shot("-limits");
+        Go(0);
         ToggleMini();
+        Check(miniDisplayed == exhausted, "short exhausted limit controls the mini countdown");
+        await Shot("-limits-mini");
+        liveWindows = savedLimits;
+        Render(true);
         await Shot("-mini");
         await PreviewFloating(Shot);
         var savedMini = miniLayout;

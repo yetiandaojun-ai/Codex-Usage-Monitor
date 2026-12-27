@@ -5,7 +5,6 @@ using System.Linq;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading;
-using System.Threading.Tasks;
 
 namespace UsageDesk;
 
@@ -15,15 +14,18 @@ internal static class LiveDiagnostic
     public static void Run(string file)
     {
         Directory.CreateDirectory(Paths.Local);
-        CliLocator.Selected = Preferences.Read().CodexExecutable;
+        var prefs = Preferences.Read();
+        if (!Dashboard.ProfileApproved(prefs) || prefs.HistoryOnly || !CliLocator.IsExecutable(prefs.CodexExecutable))
+            throw new InvalidOperationException(T("请先在连接设置中核准本机数据目录和 Codex 程序。",
+                "Approve the profile and the Codex executable in Connection settings first."));
+        CliLocator.Selected = prefs.CodexExecutable;
         var rates = Tariff.Load();
         var sw = Stopwatch.StartNew();
-        var query = Task.Run(() => Quota.Fetch(CancellationToken.None));
         using var book = new Journal(cachePath: Path.Combine(Path.GetDirectoryName(file)!, "verify-index"));
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         book.Scan(now);
         double scanSec = sw.Elapsed.TotalSeconds;
-        var quota = query.GetAwaiter().GetResult();
+        var (quota, _, windows) = Quota.FetchAccount(CancellationToken.None, null).GetAwaiter().GetResult();
         var rows = book.Collect(quota, now);
         object Result(List<Entry> data)
         {
@@ -64,6 +66,7 @@ internal static class LiveDiagnostic
             idle,
             updatesMs,
             quota,
+            windows,
             book.LocalLimit,
             book.Faults,
             book.Uncertain,

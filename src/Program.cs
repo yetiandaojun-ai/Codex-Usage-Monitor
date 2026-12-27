@@ -7,8 +7,9 @@ namespace UsageDesk;
 
 internal static class Program
 {
-    public const string Key = "Local\\CodexUsageMonitor.3.1.";
-    internal static string WakeName(bool demo) => Key + (demo ? "Demo" : "Live") + ".Show";
+    public const string Key = "Local\\CodexUsageMonitor.3.3.";
+    static string InstanceKey(bool demo) => Key + (demo ? "Demo" : "Live." + Path.GetFileName(Paths.Local));
+    internal static string WakeName(bool demo) => InstanceKey(demo) + ".Show";
 
     [STAThread]
     static int Main(string[] args)
@@ -43,7 +44,13 @@ internal static class Program
             }
 
             bool demo = mode is "--demo" or "--demo-en";
-            var name = Key + (test ? "Preview" : demo ? "Demo" : "Live");
+            if (!demo && !test)
+            {
+                Paths.EnableLocal();
+                if (mode == "--startup" && !Dashboard.ProfileApproved(Preferences.Read()))
+                    return 0;
+            }
+            var name = test ? Key + "Preview" : InstanceKey(demo);
             using var mutex = new Mutex(true, name, out bool acquired);
             if (!acquired)
             {
@@ -58,13 +65,6 @@ internal static class Program
                 return 0;
             }
 
-            if (!demo && !test)
-            {
-                Paths.EnableLocal();
-                Directory.CreateDirectory(Paths.Local);
-            }
-            if (mode == "--startup" && !Preferences.Read().LocalAccess)
-                return 0;
             var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
             var main = new Dashboard(output, demo, mode == "--demo-en");
             int status = app.Run(main);

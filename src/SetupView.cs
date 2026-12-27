@@ -15,29 +15,58 @@ sealed partial class Preferences
         get; set;
     }
     public string CodexExecutable { get; set; } = "";
+    public string ProfileId { get; set; } = "";
+    public bool HistoryOnly { get; set; } = true;
+    public bool LegacyImported
+    {
+        get; set;
+    }
+
+    internal void Approve(string id, string executable)
+    {
+        ProfileId = id;
+        LocalAccess = true;
+        HistoryOnly = string.IsNullOrEmpty(executable);
+        CodexExecutable = executable;
+    }
+
+    internal bool ApprovedFor(string id) => LocalAccess && !string.IsNullOrEmpty(id) && ProfileId == id;
 }
 
 public partial class Dashboard
 {
+    internal static bool ProfileApproved(Preferences p)
+    {
+        if (!Paths.LocalEnabled || p.SaveBlocked)
+            return false;
+        try
+        {
+            return p.ApprovedFor(Paths.ProfileId);
+        }
+        catch (InvalidDataException) { return false; }
+    }
+
+    bool HistoryOnly => !IsSample && (prefs.HistoryOnly || !prefs.LocalAccess);
+
     void ConfigureSetup()
     {
-        if (!IsSample)
-            CliLocator.Selected = prefs.LocalAccess ? prefs.CodexExecutable : "";
+        if (IsSample)
+            return;
+        if (!ProfileApproved(prefs))
+        {
+            prefs.LocalAccess = prefs.ShowTitles = false;
+            prefs.HistoryOnly = true;
+            prefs.CodexExecutable = "";
+        }
+        CliLocator.Selected = HistoryOnly ? "" : prefs.CodexExecutable;
     }
 
     bool ShowWelcomeIfNeeded()
     {
         if (IsSample)
             return true;
-        if (prefs.LocalAccess)
-        {
-            try
-            {
-                _ = Paths.Home;
-                return true;
-            }
-            catch (InvalidDataException) { /* Let the user choose demo mode until the path is corrected. */ }
-        }
+        if (ProfileApproved(prefs))
+            return HistoryOnly || CliLocator.IsExecutable(CliLocator.Selected) || RunSetup(false);
         return RunSetup(true);
     }
 
@@ -122,12 +151,30 @@ public partial class Dashboard
 
         var label = Txt("", 12.5, Sub, true);
         var dot = Dot(Dim);
-        var fileText = Txt("", 12, Sub);
+        TextBox ReadablePath(string name)
+        {
+            var field = new TextBox
+            {
+                IsReadOnly = true,
+                IsTabStop = true,
+                TextWrapping = TextWrapping.Wrap,
+                MaxLines = 4,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Foreground = B(Ink),
+                Background = B(Light),
+                FontSize = 12 * FontScale,
+                BorderThickness = new Thickness(0),
+                IsReadOnlyCaretVisible = true
+            };
+            AutomationProperties.SetName(field, name);
+            return field;
+        }
+        var fileText = ReadablePath(T("Codex 程序位置", "Codex executable path"));
         var pathBox = Box(fileText, Light, 7, 10);
-        AutomationProperties.SetName(fileText, T("Codex 程序位置", "Codex executable path"));
-
+        CheckBox? import = null;
         Button accept = null!;
-        accept = ActionButton(welcome ? T("启用本机数据", "Use local data") : T("保存并同步", "Save and sync"), Connect, "check", true);
+        accept = ActionButton(T("连接并同步", "Connect and sync"), () => Connect(false), "check", true);
+        var history = ActionButton(T("仅查看本机历史", "Local history only"), () => Connect(true), "clock");
         var automatic = ActionButton(T("自动检测", "Auto-detect"), () => { selected = ""; Detect(); }, "refresh");
         var browse = ActionButton(T("选择程序", "Browse"), Browse, "search");
         void Detect()
@@ -136,12 +183,13 @@ public partial class Dashboard
             candidate = IsSample ? "codex.exe" : CliLocator.Detect(selected);
             bool found = candidate != null;
             dot.Fill = B(found ? Sea : Gold);
-            label.Text = found ? explicitPath ? T("手动指定", "Manual path") : T("已检测到程序", "Detected") : explicitPath ? T("所选程序不可用", "Invalid path") : T("未找到程序", "Not found");
+            label.Text = found ? candidate == CliLocator.Selected && !IsSample ? T("已确认", "Approved") : T("待确认", "Pending approval") :
+                explicitPath ? T("路径失效，请重新选择", "Unavailable. Select again.") : T("未找到程序", "Not found");
             label.Foreground = B(found ? Teal : Warm);
-            fileText.Text = IsSample ? T("codex.exe  ·  示例安装位置", "codex.exe  ·  Example installation") :
+            fileText.Text = IsSample ? @"C:\Example\Codex\codex.exe" :
                 candidate ?? (explicitPath ? selected : T("可手动选择可信的 codex.exe，或仅查看历史记录。", "Select a trusted codex.exe or view local history only."));
             fileText.ToolTip = fileText.Text;
-            accept.IsEnabled = !explicitPath || found;
+            accept.IsEnabled = found;
         }
 
         void Browse()
@@ -170,29 +218,59 @@ public partial class Dashboard
             Detect();
         }
 
-        void Connect()
+        void Connect(bool historyOnly)
         {
             if (IsSample)
             {
                 finish(SetupChoice.Cancel);
                 return;
             }
-            if (selected.Length > 0)
+            string approved = "";
+            if (!historyOnly)
             {
-                Detect();
-                if (candidate == null)
+                // Recheck exactly the path visible in the dialog, never rediscover on click.
+                approved = candidate ?? "";
+                if (!CliLocator.IsExecutable(approved))
+                {
+                    selected = approved;
+                    Detect();
                     return;
-                if (!string.Equals(CliLocator.Selected, selected, StringComparison.OrdinalIgnoreCase) &&
+                }
+                if (!string.Equals(CliLocator.Selected, approved, StringComparison.OrdinalIgnoreCase) &&
                     MessageBox.Show(Window.GetWindow(content),
-                        T("助手将运行以下程序查询登录账号和额度。请确认它来自可信的 Codex 安装目录。\n\n", "This program will retrieve account and quota information. Confirm that it belongs to a trusted Codex installation.\n\n") + candidate,
+                        T("助手将运行以下程序查询登录账号和额度。请确认它来自可信的 Codex 安装目录。\n\n", "This program will retrieve account and quota information. Confirm that it belongs to a trusted Codex installation.\n\n") + approved,
                         T("确认程序位置", "Confirm executable path"), MessageBoxButton.OKCancel, MessageBoxImage.Question,
                         MessageBoxResult.Cancel) != MessageBoxResult.OK)
                     return;
             }
-            prefs.LocalAccess = true;
-            prefs.CodexExecutable = selected;
-            CliLocator.Selected = selected;
-            if (!Save())
+            if (import?.IsChecked == true)
+            {
+                if (!Paths.TryImportLegacy(Paths.LegacyRoot, Paths.ProfileId, approved, prefs.Language))
+                {
+                    MessageBox.Show(Window.GetWindow(content),
+                        T("旧资料不完整、无法验证或目标档案已有内容。未合并资料，旧文件保留。可取消勾选后新建档案。", "Some records could not be verified or the target is not empty. Nothing was merged. Uncheck import to start fresh."),
+                        T("无法导入", "Import failed"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                ReloadImportedProfile();
+                import.IsChecked = false;
+                import.IsEnabled = false;
+            }
+            bool changed = CliLocator.Selected != approved;
+            var previous = (prefs.ProfileId, prefs.LocalAccess, prefs.HistoryOnly, prefs.CodexExecutable ?? "");
+            prefs.Approve(Paths.ProfileId, approved);
+            if (!profileReady && !prefs.Save())
+            {
+                (prefs.ProfileId, prefs.LocalAccess, prefs.HistoryOnly, prefs.CodexExecutable) = previous;
+                MessageBox.Show(Window.GetWindow(content),
+                    T("无法保存此目录的访问设置。请检查文件权限后重试。如果配置已被修改，请重启助手。", "Could not save access for this profile. Check permissions and retry. If settings changed, restart the monitor."),
+                    T("尚未连接", "Connection pending"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            CliLocator.Selected = approved;
+            if (changed && book != null)
+                ResetConnectionState();
+            if (profileReady && !Save())
                 MessageBox.Show(Window.GetWindow(content), T("设置未能写入本机。本次仍可使用，重启后请重新检查设置。", "Settings could not be saved. Check them again after restarting the app."),
                     T("仅本次生效", "This session only"), MessageBoxButton.OK, MessageBoxImage.Information);
             finish(SetupChoice.Local);
@@ -225,10 +303,14 @@ public partial class Dashboard
             }
         }
         var details = Stack(Col("* a", Txt(T("本机数据", "Local data"), 14, Ink, true), home));
+        var rootText = ReadablePath(T("数据根目录", "Data folder"));
+        rootText.Text = IsSample ? @"C:\Example\.codex" : logRoot ?? "";
+        details.Children.Add(Pad(Box(rootText, Light, 7, 9), 0, 7));
         if (detailsWarning != null)
         {
             details.Children.Add(Pad(AccountNote(detailsWarning + T(" 请修正环境变量后重新打开，或选择进入演示。", " Correct the environment variable and reopen, or try the demo."), Warm), 0, 8));
             accept.IsEnabled = false;
+            history.IsEnabled = false;
             automatic.IsEnabled = false;
             browse.IsEnabled = false;
         }
@@ -240,14 +322,23 @@ public partial class Dashboard
             string connection = getting ? T("查询中", "Checking") : Active() != null && !fallback ? T("已获取额度", "Quota synced") : T("额度尚未同步", "Quota pending");
             details.Children.Add(Pad(Txt(dataStatus + "   ·   " + connection, 12, Sub), 0, 7));
         }
-        details.Children.Add(Pad(AccountNote(T("启用后读取本机 Codex 会话日志并保存统计索引。通过 Codex 查询登录信息和额度，查询可能联网。", "Local mode reads Codex session logs and saves a usage index. Codex may go online to check account and quota information.")), 0, 7));
+        details.Children.Add(Pad(AccountNote(T("两种模式均读取上方目录的会话日志并保存统计索引。仅查看历史不会运行 Codex。连接后将运行已确认的程序查询账号和额度，可能联网。", "Both modes read session logs here and save a local index. History only never runs Codex. Connecting runs the approved program and may go online for account and quota data.")), 0, 7));
+        if (welcome && !IsSample && logRoot != null && Paths.HasLegacy)
+        {
+            string title = T("我确认旧资料全部来自上方目录，导入旧档案", "I confirm all old records belong here. Import them.");
+            import = new CheckBox { Content = AccountNote(title), Foreground = B(Ink), IsChecked = false };
+            AutomationProperties.SetName(import, title);
+            details.Children.Add(Pad(import, 0, 10));
+            details.Children.Add(Pad(AccountNote(T("旧版未绑定目录。导入账号、任务、轨迹与月报，保留原件。不会继承程序授权、标题、联网汇率或提醒。不确定来源时请勿勾选。", "Older data was not tied to a folder. Import accounts, tasks, readings and months, keeping originals. CLI approval, titles, online rates and alerts stay off. Leave unchecked if unsure."), Warm), 0, 6));
+        }
         details.Children.Add(Pad(AccountNote(T("演示模式使用模拟数据，不读取你的账号或会话记录。", "Demo mode uses generated data and never reads your account or sessions.")), 0, 6));
         content.Children.Add(Pad(PanelCard(details, 15), 0, 14));
 
         var demo = ActionButton(T("进入演示", "Try demo"), () => finish(SetupChoice.Demo), "play");
         var cancel = ButtonEl(Txt(welcome ? T("退出", "Exit") : T("取消", "Cancel"), 12.5, Sub, true),
             () => finish(SetupChoice.Cancel), welcome ? T("退出助手", "Exit app") : T("放弃更改", "Discard changes"), Clear, 7, 7);
-        content.Children.Add(Pad(Col("a * a a", cancel, new Grid(), demo, Pad(accept, 8)), 0, 17));
+        content.Children.Add(Pad(Col("a * a", cancel, new Grid(), demo), 0, 12));
+        content.Children.Add(Pad(Col("* a a", new Grid(), history, Pad(accept, 8)), 0, 8));
         content.Width = 456;
         if (detailsWarning == null)
             Detect();
@@ -257,12 +348,14 @@ public partial class Dashboard
     FrameworkElement EmptyGuide(bool connected)
     {
         bool sample = IsSample;
-        bool found = sample || connected || CliLocator.Detect(CliLocator.Selected) != null;
+        bool found = sample || !HistoryOnly && (connected || CliLocator.IsExecutable(CliLocator.Selected));
         bool history = windows.Count > 0;
         var title = sample ? T("暂无演示用量", "No demo activity") :
+            HistoryOnly ? T("仅查看本机历史", "Local history only") :
             connected ? T("已连接，当前周期暂无本机用量", "Connected. No local activity this cycle.") :
             !found ? T("未找到 Codex 程序", "Codex not found") : T("暂未同步账号额度", "Account quota unavailable");
         var note = sample ? T("可返回本机模式查看自己的账号。", "Use local mode to view your account.") :
+            HistoryOnly ? T("当前不运行 Codex。可在连接设置中确认程序位置并启用额度查询。", "Codex is disabled. Approve an executable in Connection settings to query quota.") :
             connected ? T("完成一次 Codex 请求后，助手会自动更新。若已有使用记录，请检查 CODEX_HOME 是否指向对应的日志目录。", "Usage updates after your next Codex request. If sessions already exist, check that CODEX_HOME points to the correct profile.") :
             !found ? T("请安装并登录 Codex，或在连接设置中指定 codex.exe。你也可以先使用演示模式。", "Install and sign in to Codex, select codex.exe in Connection settings, or try the demo.") :
             T("请确认 Codex 已登录且网络可用，然后重新同步。历史记录可在本地查看。", "Check your sign-in and network connection, then sync again. Saved history is available locally.");

@@ -182,7 +182,7 @@ public partial class Dashboard
         m.BorderBrush = B(Line);
         plan = Txt(Active()?.Title ?? "Codex", 13, Ink, true);
         var badge = Box(Icon("pulse", Teal, 19), Aqua, 11, 8);
-        var a = ButtonEl(compactNav ? badge : Row(badge, Pad(Stack(plan, Txt(T("用量助手  3.2.1", "Monitor  3.2.1"), 11.5, Sub)), 9)), Diagnostics, T("套餐与同步状态", "Plan and sync status"), Clear, 4, 3);
+        var a = ButtonEl(compactNav ? badge : Row(badge, Pad(Stack(plan, Txt(T("用量助手  3.3.0", "Monitor  3.3.0"), 11.5, Sub)), 9)), Diagnostics, T("套餐与同步状态", "Plan and sync status"), Clear, 4, 3);
         a.HorizontalContentAlignment = compactNav ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         var navigator = new ScrollViewer { Content = panel, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, Focusable = false };
         navigator.SizeChanged += (_, _) =>
@@ -223,7 +223,7 @@ public partial class Dashboard
     FrameworkElement SyncDetails(Action close, Action reload)
     {
         var q = Active();
-        var head = Col("* a", Row(Mid(Mark()), Pad(Stack(Txt(T("数据同步", "Data sync"), 17, Ink, true), Txt(T("Codex 用量助手  3.2.1", "Codex Usage Monitor  3.2.1"), 12, Sub)), 10)),
+        var head = Col("* a", Row(Mid(Mark()), Pad(Stack(Txt(T("数据同步", "Data sync"), 17, Ink, true), Txt(T("Codex 用量助手  3.3.0", "Codex Usage Monitor  3.3.0"), 12, Sub)), 10)),
             Chip(q == null ? T("未同步", "Not synced") : offline ? T("上次同步", "Last sync") : getting ? T("更新中", "Updating") : T("已连接", "Connected"), fallback ? Warm : Teal, fallback ? Light : Aqua));
         var panel = Stack(head);
         FrameworkElement Stat(string label, string value, string? color = null)
@@ -430,6 +430,12 @@ public partial class Dashboard
             DailyTools();
             return;
         }
+        if (page < 3 && ViewConflict)
+        {
+            var action = picked != null ? (returnAccounts ? ActionButton(T("账号用量", "Accounts"), ShowAccounts, "back") : ActionButton(T("周期列表", "History"), ReturnHistory, "back")) : ActionButton(T("重新同步", "Retry"), Manual, "refresh");
+            container.Child = Pad(Col("a *", action, Pad(Txt(T("等待确认归属，已暂停导出和分享", "Sharing and export paused until ownership is verified"), 12.5, Warm), 14)), 22, 13, 22, 13);
+            return;
+        }
         if (page < 3 && MeasuringHere)
         {
             MeasureToolbar();
@@ -472,13 +478,14 @@ public partial class Dashboard
             return;
         }
         tableDirty = false;
-        if (ready)
-            Compute();
         if (mini)
         {
             Mini();
+            lastPaint = Now;
             return;
         }
+        if (ready)
+            Compute();
         if (!force && page == 4)
         {
             UpdateStatus();
@@ -489,7 +496,7 @@ public partial class Dashboard
         clock = null;
         Toolbar();
         UpdateStatus();
-        if (!force && !ViewConflict && ready && page == 1 && viewing != null && inspect == null && sessionRefresh != null && sessionSearch?.IsLoaded == true)
+        if (!force && !ViewConflict && (picked != null || accountId > 0) && ready && page == 1 && viewing != null && inspect == null && sessionRefresh != null && sessionSearch?.IsLoaded == true)
         {
             sessionRefresh();
             UpdateStatus();
@@ -497,7 +504,7 @@ public partial class Dashboard
             restorePageDraft();
             return;
         }
-        if (!force && !ViewConflict && ready && page == 0 && overviewRefresh != null && viewing != null && body.Child?.IsVisible == true)
+        if (!force && !ViewConflict && (picked != null || accountId > 0) && ready && page == 0 && overviewRefresh != null && viewing != null && body.Child?.IsVisible == true)
         {
             overviewRefresh();
             FollowSegment(focused);
@@ -519,6 +526,13 @@ public partial class Dashboard
         {
             exportList = new();
             body.Child = EmptyGuide(false);
+        }
+        else if (page < 3 && picked == null && accountId == 0 && live != null)
+        {
+            exportList = new();
+            body.Child = PanelCard(Stack(Txt(T("账号身份未确认", "Account identity unavailable"), 18, Ink, true),
+                Pad(AccountNote(T($"当前查询返回剩余 {live.Left:0.#}%。此读数未绑定到已保存的账号。重新确认前暂停当前账号明细和导出。", $"The unverified response shows {live.Left:0.#}% left. Its usage is isolated until sign-in is verified.")), 0, 12),
+                Pad(Row(ActionButton(T("重新同步", "Retry"), Manual, "refresh", true), Pad(ActionButton(T("账号用量", "Accounts"), ShowAccounts, "people"), 12)), 0, 15)), 22);
         }
         else if (page < 3 && ViewConflict && viewing is { } colliding)
         {

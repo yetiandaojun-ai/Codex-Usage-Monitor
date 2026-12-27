@@ -15,15 +15,16 @@ class Journal : IDisposable
     readonly Dictionary<string, Segment> sources = new(StringComparer.OrdinalIgnoreCase);
     readonly string root, cache;
     // Publish an immutable view after each scan. A UI read never waits for disk I/O.
-    sealed record View(List<Period> Periods, (long Time, int Total)[] Unknown, Limit? Latest);
+    sealed record View(List<Period> Periods, (long Time, int Total)[] Unknown, Limit? Latest,
+        Limit[] Readings, long Revision, int Faults);
     sealed record Period(Limit Limit, List<Entry> Rows);
-    volatile View snapshot = new(new(), Array.Empty<(long, int)>(), null);
+    volatile View snapshot = new(new(), Array.Empty<(long, int)>(), null, Array.Empty<Limit>(), 0, 0);
     public int CountUnknown(long fromInclusive, long toExclusive) => snapshot.Unknown.Count(r => r.Time >= fromInclusive && r.Time < toExclusive);
     public long UnknownTokens(long fromInclusive, long toExclusive) => snapshot.Unknown.Where(r => r.Time >= fromInclusive && r.Time < toExclusive).Sum(r => (long)r.Total);
-    public int Faults
-    {
-        get; private set;
-    }
+    public int Faults => snapshot.Faults;
+    public long Revision => snapshot.Revision;
+    long scannedAt;
+    public long ScannedAt => Interlocked.Read(ref scannedAt);
     public int Uncertain
     {
         get; private set;
@@ -34,8 +35,10 @@ class Journal : IDisposable
     {
         root = cache = string.Empty;
         inMemory = true;
+        scannedAt = sample.Active.Stamp;
         snapshot = new(sample.Periods.Select(x => new Period(x.Window, x.Rows.OrderBy(r => r.Time).ToList()))
-            .OrderByDescending(p => p.Limit.Stamp).ToList(), Array.Empty<(long, int)>(), sample.Active);
+            .OrderByDescending(p => p.Limit.Stamp).ToList(), Array.Empty<(long, int)>(), sample.Active,
+            sample.Periods.Select(p => p.Window).OrderBy(q => q.Stamp).ToArray(), 1, 0);
     }
     public Journal(string? rootPath = null, string? cachePath = null)
     {
@@ -45,8 +48,7 @@ class Journal : IDisposable
     }
     static string Fingerprint(FileStream fs, long offset)
     {
-        // Rewrites often keep the same final quota event. Bound the cost of a
-        // manual recheck on multi-gigabyte sessions without trusting that tail alone.
+        // A cheap hint for automatic updates only. Manual scans always replay the file.
         const int block = 4096;
         Span<byte> bytes = stackalloc byte[(int)Math.Min(3 * block, offset)];
         if (offset <= bytes.Length)
@@ -75,13 +77,18 @@ class Journal : IDisposable
             {
                 using var file = File.OpenRead(path);
                 var cached = JsonSerializer.Deserialize<Segment>(file);
-                if (cached is { Offset: >= 0, Rows: not null, Observed: >= 0, Model: not null, Tier: not null, Effort: not null } &&
+                // Older cache versions recorded neither the coverage start nor independent readings.
+                if (cached is
+                    {
+                        Offset: >= 0, Rows: not null, Observed: >= 0, Model: not null, Tier: not null, Effort: not null,
+                        HistoryStart: > 0, Readings: not null, Invalid: >= 0
+                    } &&
+                    cached.Readings.All(q => q != null && ValidLimit(q)) &&
                     cached.Offset <= cached.Observed && cached.Pending >= 0 && cached.Pending <= cached.Rows.Count && ValidLimit(cached.Last) &&
                     cached.Rows.All(r => r != null && r.SessionKey != null && r.Effort != null && r.Tier != null && r.Model != null &&
                         r.Time is >= 0 and <= 20000000000 && r.Input >= 0 && r.Output >= 0 && r.Input <= int.MaxValue - r.Output &&
                         r.Cache >= 0 && r.Cache <= r.Input && r.Write >= 0 && r.Write <= r.Input - r.Cache &&
-                        r.Reason >= 0 && r.Reason <= r.Output && !string.IsNullOrEmpty(r.Id) && ValidLimit(r.Meter) &&
-                        (cached.Model != "" || r.Model != "unknown")))
+                        r.Reason >= 0 && r.Reason <= r.Output && !string.IsNullOrEmpty(r.Id) && ValidLimit(r.Meter)))
                     return cached;
             }
             catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { }
@@ -127,18 +134,20 @@ class Journal : IDisposable
     {
         var (info, key, packed) = job;
         bool cold = !sources.TryGetValue(key, out var current);
-        var seg = current ?? Restore(key);
+        long oldest = now - HistorySeconds;
+        // A changed prefix can be missed by the incremental sampler and have its new
+        // size committed on a later append. Never trust that cursor for a deep scan.
+        var seg = checkContent ? new Segment() : current ?? Restore(key);
         long birth = info.CreationTimeUtc.Ticks;
-        if (seg.Created != 0 && seg.Created != birth)
+        if ((seg.Created != 0 && seg.Created != birth) || seg.HistoryStart > oldest)
         {
             seg = new();
             cold = true;
         }
-        long oldest = now - HistorySeconds;
         long write = info.LastWriteTimeUtc.Ticks;
         void Flush()
         {
-            if (seg.Dirty && (cold || now - seg.SavedAt >= 30))
+            if (seg.Dirty && (checkContent || cold || now < seg.SavedAt || now - seg.SavedAt >= 30))
                 Save(key, seg, now);
         }
         if (!checkContent && !cold && packed && seg.PackedSize == info.Length && seg.PackedWrite == write)
@@ -187,7 +196,7 @@ class Journal : IDisposable
                 file.Position = 0;
                 buf.ReadMeta(file, seg);
             }
-            if (seg.Length == size)
+            if (seg.Length == size && seg.Created != 0)
             {
                 Flush();
                 return cold || !ReferenceEquals(current, seg) ? seg : null;
@@ -201,8 +210,12 @@ class Journal : IDisposable
             seg.Append(file, src, oldest, buf.Chunk, buf.Line, ct);
             seg.Tail = Fingerprint(file, seg.Length);
             seg.CursorOnly = incremental && seg.Rows.Count == current!.Rows.Count && seg.Pending == current.Pending &&
-                seg.Invalid == current.Invalid && seg.Last == current.Last;
+                seg.Invalid == current.Invalid && seg.Last == current.Last && seg.Readings.Count == current.Readings.Count;
         }
+        if (checkContent && current != null)
+            seg.CursorOnly = seg.Invalid == current.Invalid && seg.Pending == current.Pending && seg.Last == current.Last &&
+                seg.Rows.SequenceEqual(current.Rows) && seg.Readings.SequenceEqual(current.Readings);
+        seg.HistoryStart = oldest;
         seg.PackedWrite = write;
         seg.Created = birth;
         seg.Dirty = true;
@@ -306,9 +319,14 @@ class Journal : IDisposable
             foreach (var f in new DirectoryInfo(path).EnumerateFiles("*.jsonl*", options))
             {
                 bool z = f.Name.EndsWith(".jsonl.zst", StringComparison.OrdinalIgnoreCase);
-                if (z ? f.LastWriteTimeUtc < archiveCut && f.CreationTimeUtc < archiveCut : !f.Name.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
+                if (!z && !f.Name.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
                     continue;
                 var key = Json.Hash(root + ":" + Path.GetRelativePath(root, f.FullName));
+                // Imported archives may keep old filesystem timestamps. F5 checks
+                // them too, and a later incremental scan must retain that evidence.
+                if (z && !checkContent && f.LastWriteTimeUtc < archiveCut && f.CreationTimeUtc < archiveCut &&
+                    !sources.ContainsKey(key) && !File.Exists(Path.Combine(cache, key + ".json")))
+                    continue;
                 if (active.Add(key))
                     jobs.Add(new(f, key, z));
             }
@@ -328,7 +346,7 @@ class Journal : IDisposable
             }
             catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException)) { Interlocked.Increment(ref bad); }
         }
-        if (sources.Count == 0 && jobs.Count > 10)
+        if ((checkContent || sources.Count == 0) && jobs.Count > 10)
         {
             jobs.Sort((x, y) => y.Info.Length.CompareTo(x.Info.Length));
             var opts = new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 3, 2, 4) };
@@ -337,6 +355,7 @@ class Journal : IDisposable
         else
             for (int i = 0; i < jobs.Count; i++)
                 Load(i, buffers);
+        ct.ThrowIfCancellationRequested();
         if (bad > 0)
             Interlocked.Exchange(ref notified, 1);
         for (int i = 0; i < read.Length; i++)
@@ -359,11 +378,10 @@ class Journal : IDisposable
             if (!job.Packed && sources.TryGetValue(job.Key, out var seg) &&
             (seg.Last?.Stamp >= now - 1800 || seg.Rows.LastOrDefault()?.Time >= now - 1800 || seg.Length > seg.Offset))
                 recent.Add((job.Info.FullName, seg));
-        int issues = bad + sources.Values.Sum(s => s.Invalid);
+        int issues = (int)Math.Min(int.MaxValue, bad + sources.Values.Sum(s => (long)s.Invalid));
         if (issues != Faults)
             changed = true;
-        Faults = issues;
-        if (now >= expireAt)
+        if (now >= expireAt || now < viewTime)
         {
             // Compact stale rows once per day, not on every timer tick.
             foreach (var seg in sources.Values)
@@ -372,9 +390,12 @@ class Journal : IDisposable
                 for (int i = 0; i < seg.Pending; i++)
                     if (seg.Rows[i].Time < now - HistorySeconds)
                         expiredMature++;
-                if (seg.Rows.RemoveAll(x => x.Time < now - HistorySeconds) > 0)
+                int removed = seg.Rows.RemoveAll(x => x.Time < now - HistorySeconds);
+                int readings = seg.Readings.RemoveAll(q => q.Stamp < now - HistorySeconds);
+                if (removed > 0 || readings > 0)
                 {
                     seg.Pending -= expiredMature;
+                    seg.HistoryStart = now - HistorySeconds;
                     changed = true;
                     seg.Dirty = true;
                 }
@@ -382,7 +403,8 @@ class Journal : IDisposable
             expireAt = now + 86400;
         }
         if (changed)
-            snapshot = BuildView(now);
+            snapshot = BuildView(now, issues);
+        Interlocked.Exchange(ref scannedAt, now);
         return changed;
     }
 
@@ -391,11 +413,19 @@ class Journal : IDisposable
     sealed class Group
     {
         public readonly List<Entry> Rows = new();
+        public Group? Owner;
         public Limit Anchor;
         public Limit MostRecent;
         public Group(Limit q)
         {
             Anchor = MostRecent = q;
+            Owner = this;
+        }
+        public void Merge(Group source)
+        {
+            source.Owner = this;
+            Rows.AddRange(source.Rows);
+            Include(source.MostRecent);
         }
         public void Include(Limit q)
         {
@@ -432,7 +462,7 @@ class Journal : IDisposable
             return bracketed * 4 >= Rows.Count * 3;
         }
     }
-    View BuildView(long now)
+    View BuildView(long now, int issues)
     {
         long oldest = now - HistorySeconds;
         long recheck = long.MaxValue;
@@ -444,7 +474,16 @@ class Journal : IDisposable
             return time <= now;
         }
         var bins = new Dictionary<(string, int, long), Group>();
-        var ignored = new List<Entry>();
+        var readings = new HashSet<Limit>();
+        var ignored = new Dictionary<string, Entry>(StringComparer.Ordinal);
+        var claims = new Dictionary<string, (Group Bin, Entry Row)>(StringComparer.Ordinal);
+        // Only responses with more than one distinct window need an ownership check.
+        var multiple = new Dictionary<string, HashSet<Group>>(StringComparer.Ordinal);
+        void Ignore(Entry row)
+        {
+            if (!ignored.TryGetValue(row.Id, out var other) || row.Time < other.Time)
+                ignored[row.Id] = row;
+        }
         Group Find(Limit m)
         {
             var key = (m.Plan, m.Minutes, m.Reset);
@@ -454,25 +493,48 @@ class Journal : IDisposable
             return g;
         }
         static bool Valid(Limit m, long t) => t >= m.Start - 30 && t < m.Reset + 10;
-        foreach (var seg in sources.Values)
+        foreach (var key in sources.Keys.Order(StringComparer.Ordinal))
         {
+            var seg = sources[key];
+            foreach (var reading in seg.Readings)
+                if (InView(reading.Stamp) && Valid(reading, reading.Stamp))
+                    readings.Add(reading);
             foreach (var row in seg.Rows)
             {
                 if (!InView(row.Time))
                     continue;
                 if (row.Meter is not { } m || !Valid(m, row.Time) || !InView(m.Stamp))
                 {
-                    ignored.Add(row);
+                    Ignore(row);
                     continue;
                 }
-                Find(m).Rows.Add(row);
+                var bin = Find(m);
+                if (claims.TryAdd(row.Id, (bin, row)))
+                    continue;
+                var earlier = claims[row.Id];
+                if (earlier.Bin != bin)
+                {
+                    if (!multiple.TryGetValue(row.Id, out var candidates))
+                        multiple[row.Id] = candidates = new() { earlier.Bin };
+                    candidates.Add(bin);
+                }
+                // Prefer a named source when an older copy omitted the plan.
+                if ((earlier.Bin.Anchor.Plan.Length == 0 && m.Plan.Length != 0) ||
+                    (earlier.Bin.Anchor.Plan == m.Plan && row.Time < earlier.Row.Time))
+                    claims[row.Id] = (bin, row);
             }
-            if (seg.Last is { } last && InView(last.Stamp) && Valid(last, last.Stamp))
-                Find(last);
         }
+        // Only unambiguous IDs vote for an anchor. Copies cannot turn a small
+        // intermediate window into a bridge between two established periods.
+        foreach (var (bin, row) in claims.Values)
+            if (!multiple.ContainsKey(row.Id))
+                bin.Rows.Add(row);
+        foreach (var reading in readings)
+            Find(reading);
         var groups = new List<Group>();
         var unknown = new List<Group>();
-        foreach (var g in bins.Values.OrderByDescending(g => g.Rows.Count).ThenBy(g => g.Anchor.Reset))
+        foreach (var g in bins.Values.OrderByDescending(g => g.Rows.Count).ThenBy(g => g.Anchor.Reset)
+            .ThenBy(g => g.Anchor.Minutes).ThenBy(g => g.Anchor.Plan, StringComparer.Ordinal))
         {
             if (g.Anchor.Plan.Length == 0)
             {
@@ -485,8 +547,7 @@ class Journal : IDisposable
                 groups.Add(g);
                 continue;
             }
-            target.Rows.AddRange(g.Rows);
-            target.Include(g.MostRecent);
+            target.Merge(g);
         }
         var unlabeled = new List<Group>();
         foreach (var g in unknown)
@@ -498,44 +559,45 @@ class Journal : IDisposable
                 // anonymous period when no named period near it could own these rows.
                 if (groups.Any(h => h.Anchor.Minutes == g.Anchor.Minutes && Math.Abs(h.Anchor.Reset - g.Anchor.Reset) <= 600))
                 {
-                    ignored.AddRange(g.Rows);
+                    g.Owner = null;
+                    g.Rows.ForEach(Ignore);
                     continue;
                 }
                 var other = unlabeled.FirstOrDefault(h => h.Anchor.Same(g.Anchor));
                 if (other == null)
                     unlabeled.Add(g);
                 else
-                {
-                    other.Rows.AddRange(g.Rows);
-                    other.Include(g.MostRecent);
-                }
+                    other.Merge(g);
                 continue;
             }
             if (matches.Length != 1)
             {
-                ignored.AddRange(g.Rows);
+                g.Owner = null;
+                g.Rows.ForEach(Ignore);
                 continue;
             }
-            matches[0].Rows.AddRange(g.Rows);
-            matches[0].Include(g.MostRecent);
+            matches[0].Merge(g);
         }
         groups.AddRange(unlabeled);
         var result = new List<Period>();
         Limit? latest = null;
-        var owners = new Dictionary<string, Group?>(groups.Sum(g => g.Rows.Count), StringComparer.Ordinal);
-        foreach (var g in groups)
-            foreach (var row in g.Rows)
-            {
-                if (!owners.TryAdd(row.Id, g) && !ReferenceEquals(owners[row.Id], g))
-                    owners[row.Id] = null;
-            }
-        var included = new HashSet<string>(owners.Count, StringComparer.Ordinal);
+        foreach (var (id, candidates) in multiple)
+        {
+            var (bin, row) = claims[id];
+            // Two incompatible sources can both be close to a third anchor.
+            // Such a bridge is not evidence that the response has one owner.
+            if (bin.Owner is { } owner && candidates.All(c => c.Owner == null || c.Owner == owner) &&
+                candidates.Max(c => c.Anchor.Reset) - candidates.Min(c => c.Anchor.Reset) <= 30)
+                owner.Rows.Add(row);
+            else
+                Ignore(row);
+        }
         var drift = groups.Where(g => groups.Any(g.LooksLikeDrift)).ToHashSet();
         foreach (var g in groups)
         {
             if (drift.Contains(g))
             {
-                ignored.AddRange(g.Rows);
+                g.Rows.ForEach(Ignore);
                 continue;
             }
             var q = g.MostRecent with
@@ -543,45 +605,36 @@ class Journal : IDisposable
                 Reset = g.Anchor.Reset,
                 Plan = g.Anchor.Plan
             };
-            if (latest == null || latest.Stamp < q.Stamp)
+            if (latest == null || latest.Stamp < q.Stamp || (latest.Stamp == q.Stamp && latest.Used < q.Used))
                 latest = q;
             if (g.Rows.Count == 0)
                 continue;
-            g.Rows.RemoveAll(x =>
-            {
-                if (owners[x.Id] != null)
-                    return !included.Add(x.Id);
-                ignored.Add(x);
-                return true;
-            });
-            if (g.Rows.Count == 0)
-                continue;
+            foreach (var row in g.Rows)
+                ignored.Remove(row.Id);
             g.Rows.Sort((x, y) => x.Time != y.Time ? x.Time.CompareTo(y.Time) : string.CompareOrdinal(x.Id, y.Id));
             result.Add(new Period(q, g.Rows));
         }
-        result.Sort((a, b) => b.Limit.Stamp.CompareTo(a.Limit.Stamp));
+        result.Sort((a, b) => b.Limit.Stamp != a.Limit.Stamp ? b.Limit.Stamp.CompareTo(a.Limit.Stamp)
+            : a.Limit.Reset.CompareTo(b.Limit.Reset));
         // Unknown entries are counted once, even when the same response is found
         // in both a live file and its archived copy. Prefer an attributed copy.
-        var unknownRows = ignored.Where(x => included.Add(x.Id)).Select(x => (x.Time, x.Total)).ToArray();
+        var unknownRows = ignored.Values.Select(x => (x.Time, x.Total)).ToArray();
         viewTime = now;
         recheckView = recheck;
-        return new(result, unknownRows, latest);
+        return new(result, unknownRows, latest, readings.OrderBy(q => q.Stamp).ThenBy(q => q.Used)
+            .ThenBy(q => q.Reset).ThenBy(q => q.Minutes).ThenBy(q => q.Plan, StringComparer.Ordinal).ToArray(),
+            snapshot.Revision + 1, issues);
     }
     public List<Limit> Windows(long now) => Windows(now, null);
     public List<Limit> Windows(long now, Limit? current)
     {
         var result = snapshot.Periods.Where(p => p.Limit.Stamp >= now - HistorySeconds)
             .Select(p => p.Limit).ToList();
-        if (current != null)
+        if (current != null && !result.Any(m => Matches(current, m)))
         {
-            // Collect chooses the closest compatible reset. Replace that exact
-            // period here too, even if another overlapping anchor is more recent.
-            var nearest = result.Where(m => Matches(current, m)).MinBy(m => Math.Abs(m.Reset - current.Reset));
-            int n = nearest == null ? -1 : result.IndexOf(nearest);
-            if (n < 0)
-                result.Add(current);
-            else
-                result[n] = current;
+            // Account ownership is decided against observed anchors. Replacing
+            // one with the live reset can conceal a nearby account conflict.
+            result.Add(current);
             result.Sort((a, b) => b.Stamp.CompareTo(a.Stamp));
         }
         return result;
@@ -589,15 +642,53 @@ class Journal : IDisposable
     static bool Matches(Limit q, Limit period) =>
         q.Plan.Equals(period.Plan, StringComparison.OrdinalIgnoreCase) && q.Same(period);
 
-    public List<Entry> Collect(Limit q, long now)
+    static Period? Resolve(View view, Limit q) =>
+        view.Periods.Where(p => Matches(q, p.Limit)).MinBy(p => Math.Abs(p.Limit.Reset - q.Reset));
+    public Limit? Canonical(Limit q) => Resolve(snapshot, q)?.Limit;
+    public List<Limit> Readings(long now) => Readings(snapshot, now);
+    static List<Limit> Readings(View view, long now) =>
+        view.Readings.Where(q => q.Stamp >= now - HistorySeconds && q.Stamp <= now).ToList();
+    public (long Revision, int Faults, List<Entry> Rows, List<Limit> Readings) Capture(long now)
     {
         var view = snapshot;
-        long from = Math.Max(q.Start - 30, now - HistorySeconds), until = Math.Min(q.Reset + 10, now + 1);
-        Uncertain = view.Unknown.Count(t => t.Time >= from && t.Time < until);
-        var matches = view.Periods.Where(p => Matches(q, p.Limit)).ToArray();
-        if (matches.Length == 0)
+        var rows = view.Periods.SelectMany(p => p.Rows).Where(r => r.Time >= now - HistorySeconds && r.Time <= now).ToList();
+        return (view.Revision, view.Faults, rows, Readings(view, now));
+    }
+    public List<Entry> Collect(Limit q, long now, bool updateUncertain = true)
+    {
+        var view = snapshot;
+        var period = Resolve(view, q);
+        if (updateUncertain)
+        {
+            var anchor = period?.Limit ?? q;
+            long from = Math.Max(anchor.Start - 30, now - HistorySeconds), until = Math.Min(anchor.Reset + 10, now + 1);
+            Uncertain = view.Unknown.Count(t => t.Time >= from && t.Time < until);
+        }
+        // Membership was validated against each response's original meter.
+        // A merged or live anchor must never clip those rows a second time.
+        return Slice(period, now - HistorySeconds, now + 1);
+    }
+    public List<Entry> CollectRange(Limit q, long now, long from, long until) =>
+        Slice(Resolve(snapshot, q), Math.Max(from, now - HistorySeconds), Math.Min(until, now + 1));
+    static List<Entry> Slice(Period? period, long from, long until)
+    {
+        if (period == null || from >= until)
             return new();
-        var period = matches.MinBy(p => Math.Abs(p.Limit.Reset - q.Reset))!;
-        return period.Rows.Where(x => x.Time >= from && x.Time < until).ToList();
+        var rows = period.Rows;
+        int LowerBound(long t)
+        {
+            int lo = 0, hi = rows.Count;
+            while (lo < hi)
+            {
+                int mid = lo + (hi - lo) / 2;
+                if (rows[mid].Time < t)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            return lo;
+        }
+        int start = LowerBound(from);
+        return rows.GetRange(start, LowerBound(until) - start);
     }
 }

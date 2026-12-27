@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Input;
 using System.Windows.Media;
 
@@ -85,6 +86,7 @@ public sealed class UsageChart : FrameworkElement
     Point[] centers = Array.Empty<Point>();
     Size backdropSize;
     string? empty = T("正在读取用量记录…", "Reading usage…");
+    string reading = "";
 
     internal IReadOnlyList<Bucket> IntervalsShown => buckets;
     internal bool HasDetail => hovered >= 0;
@@ -101,7 +103,64 @@ public sealed class UsageChart : FrameworkElement
         Focusable = true;
         ClipToBounds = true;
         AutomationProperties.SetName(this, T("用量趋势", "Usage trend"));
-        AutomationProperties.SetHelpText(this, T("左右键查看各时段，回车打开所选时段的会话，Esc 收起详情", "Use the arrow keys to inspect intervals, Enter for sessions, Esc to close details."));
+        UpdateReading();
+    }
+
+    protected override AutomationPeer OnCreateAutomationPeer() => new ChartAutomationPeer(this, () => reading);
+
+    string ClockFormat(long from, long until) =>
+        step < 60 || from.Local().Second != 0 || until.Local().Second != 0 ? "HH:mm:ss" : "HH:mm";
+
+    string RangeLabel(long from, long until)
+    {
+        string fmt = ClockFormat(from, until);
+        return ChartTime.Label(from, "M/d " + fmt) + " – " +
+            ChartTime.Label(until, from.Local().Date == until.Local().Date ? fmt : "M/d " + fmt);
+    }
+
+    static string Vacant => T("此时段没有请求记录", "No requests.");
+    int Highlight => mode switch { 1 => 7, 2 => 0, 3 => 2, _ => 1 };
+    static (string Label, string Value)[] CardRows(Bucket b)
+    {
+        string Number(long n) => n.ToString("N0", DisplayCulture);
+        string cost = b.Unpriced ? T("未定价", "Unpriced") : Currency(b.Usd) + (b.Unknown > 0 ? " *" : "");
+        return new[]
+        {
+            (T("请求数", "Requests"), Number(b.Count)),
+            (T("总 Token", "Total tokens"), Number(b.Input + b.Output)),
+            (T("净 Token", "Net tokens"), Number(b.Net)),
+            (T("输入总计", "Input"), Number(b.Input)),
+            (T("缓存输入", "Cached"), Number(b.Cached)),
+            (T("非缓存输入", "Uncached"), Number(b.Input - b.Cached)),
+            (T("输出", "Output"), Number(b.Output)),
+            (b.Unknown > 0 && !b.Unpriced ? T("已计价部分", "Priced USD") : T("API 等值", "Est. USD"), cost)
+        };
+    }
+
+    void UpdateReading()
+    {
+        string value;
+        if (hovered >= 0)
+        {
+            var b = buckets[hovered];
+            string detail = Vacant;
+            if (b.Count > 0)
+            {
+                var row = CardRows(b)[Highlight];
+                detail = row.Label + " " + row.Value;
+                if (mode == 1 && b.Unknown > 0 && !b.Unpriced)
+                    detail += T($"，{b.Unknown} 笔未定价", $", {b.Unknown} unpriced");
+            }
+            value = T("已选 ", "Selected ") + RangeLabel(b.From, b.Until) + "  " + detail;
+        }
+        else
+        {
+            string span = endTime > startTime ? RangeLabel(startTime, endTime) + "  " : "";
+            value = span + (empty ?? T("未选择时段", "No interval selected"));
+        }
+        string help = empty != null ? "" : T("左右键逐段查看，Home 和 End 到首尾，回车打开非空时段的会话，Esc 收起详情。",
+            "Use Left and Right to inspect intervals, Home and End for the first and last, Enter for sessions in a non-empty interval, Esc to close details.");
+        ChartAutomationPeer.Update(this, ref reading, value, help);
     }
 
     // Keep the interval stable across resizes. Place bucket boundaries on local clock ticks,
@@ -191,6 +250,7 @@ public sealed class UsageChart : FrameworkElement
         AutomationProperties.SetName(this, empty ?? T(
             $"{MetricLabel()}趋势，按{IntervalLabel()}汇总，{PeakTitle()}{(PartialEnd ? "，" + PartialLabel : "")}",
             $"{MetricLabel()} trend, {IntervalLabel()} intervals, {PeakTitle()}{(PartialEnd ? ", " + PartialLabel : "")}"));
+        UpdateReading();
         InvalidateVisual();
     }
 
@@ -324,7 +384,14 @@ public sealed class UsageChart : FrameworkElement
         if (empty != null || centers.Length == 0)
             return;
         if (!keyboard && !suppressed)
-            hovered = IsMouseOver ? PointerAt(Mouse.GetPosition(this)) : -1;
+        {
+            int index = IsMouseOver ? PointerAt(Mouse.GetPosition(this)) : -1;
+            if (index != hovered)
+            {
+                hovered = index;
+                UpdateReading();
+            }
+        }
         UpdateCursor();
         var lineColor = TraceColor;
         var ink = Ink(lineColor);
@@ -591,9 +658,8 @@ public sealed class UsageChart : FrameworkElement
         double a = bounds.Left + pad, z = bounds.Right - pad, top = bounds.Top;
         var from = b.From.Local();
         var until = b.Until.Local();
-        bool seconds = step < 60 || from.Second != 0 || until.Second != 0;
-        string fmt = seconds ? "HH:mm:ss" : "HH:mm";
-        string date = ChartTime.Label(b.From, "M/d " + fmt) + " – " + ChartTime.Label(b.Until, from.Date == until.Date ? fmt : "M/d " + fmt);
+        string fmt = ClockFormat(b.From, b.Until);
+        string date = RangeLabel(b.From, b.Until);
         var heading = Text(date, 12.5, OnDark, true);
         if (heading.Width > z - a)
         {
@@ -614,23 +680,10 @@ public sealed class UsageChart : FrameworkElement
         g.DrawLine(rule, new Point(a, top + (small ? 25 : 30)), new Point(z, top + (small ? 25 : 30)));
         if (vacant)
         {
-            Label(g, Text(T("此时段没有请求记录", "No requests."), 12, OnDarkDim), a, top + 45);
+            Label(g, Text(Vacant, 12, OnDarkDim), a, top + 45);
             return;
         }
-        string cost = b.Unpriced ? T("未定价", "Unpriced") : Currency(b.Usd) + (b.Unknown > 0 ? " *" : "");
-        string[] names = { T("请求数", "Requests"), T("总 Token", "Total"), T("净 Token", "Net"), T("输入总计", "Input"),
-            T("缓存输入", "Cached"), T("非缓存输入", "Uncached"), T("输出", "Output"),
-            b.Unknown > 0 && !b.Unpriced ? T("已计价部分", "Priced") : T("API 等值", "Est. USD") };
-        string[] values ={b.Count.ToString("N0",DisplayCulture),(b.Input+b.Output).ToString("N0",DisplayCulture),
-            b.Net.ToString("N0",DisplayCulture),b.Input.ToString("N0",DisplayCulture),b.Cached.ToString("N0",DisplayCulture),
-            (b.Input-b.Cached).ToString("N0",DisplayCulture),b.Output.ToString("N0",DisplayCulture),cost};
-        int highlight = mode switch
-        {
-            1 => 7,
-            2 => 0,
-            3 => 2,
-            _ => 1
-        };
+        var rows = CardRows(b);
         int[] idx = h / scale < 117 ? new[] { 0, 1, 2, 7 } : small || h / scale < 164 ? new[] { 0, 1, 2, 4, 6, 7 } : h / scale >= 190 ? new[] { 0, 1, 2, 3, 4, 5, 6, 7 } : new[] { 0, 1, 2, 4, 5, 6, 7 };
         double y0 = small ? 28 : 34;
         double space = (h - (drill ? 27 : 6) - y0) / idx.Length;
@@ -638,18 +691,18 @@ public sealed class UsageChart : FrameworkElement
         {
             int i = idx[row];
             double y = top + y0 + space * (row + .5);
-            bool selected = i == highlight;
+            bool selected = i == Highlight;
             if (selected)
                 g.DrawRoundedRectangle(Ink(Color.FromArgb(22, 95, 232, 205)), null,
                 new Rect(a - 5, y - space / 2, z - a + 10, space), UiStyle.Corner(4), UiStyle.Corner(4));
             double font = Math.Min(12.25, Math.Max(8.5, space * .72 / scale));
-            var name = Text(names[i], font, selected ? Teal : OnDarkDim);
-            var number = Text(values[i], font + .25, selected ? Teal : OnDark, selected);
+            var name = Text(rows[i].Label, font, selected ? Teal : OnDarkDim);
+            var number = Text(rows[i].Value, font + .25, selected ? Teal : OnDark, selected);
             if (name.Width + number.Width > z - a - 6)
             {
                 var fit = (z - a - 6) / (name.Width + number.Width);
-                name = Text(names[i], font * fit, selected ? Teal : OnDarkDim);
-                number = Text(values[i], (font + .25) * fit, selected ? Teal : OnDark, selected);
+                name = Text(rows[i].Label, font * fit, selected ? Teal : OnDarkDim);
+                number = Text(rows[i].Value, (font + .25) * fit, selected ? Teal : OnDark, selected);
             }
             Label(g, name, a, y);
             Label(g, number, z, y, 1);
@@ -680,6 +733,7 @@ public sealed class UsageChart : FrameworkElement
             return;
         hovered = index;
         UpdateCursor();
+        UpdateReading();
         InvalidateVisual();
     }
     protected override void OnMouseMove(MouseEventArgs e)
@@ -762,11 +816,9 @@ public sealed class UsageChart : FrameworkElement
     protected override void OnLostKeyboardFocus(KeyboardFocusChangedEventArgs e)
     {
         base.OnLostKeyboardFocus(e);
-        if (keyboard)
-        {
-            keyboard = false;
-            Change(-1);
-        }
+        keyboard = false;
+        suppressed = true;
+        Change(-1);
     }
     protected override void OnKeyDown(KeyEventArgs e)
     {
@@ -790,11 +842,8 @@ public sealed class UsageChart : FrameworkElement
             case Key.End:
                 keyboard = true;
                 suppressed = false;
-                int direction = e.Key == Key.Left || e.Key == Key.End ? -1 : 1;
-                int next = e.Key == Key.Home ? 0 : e.Key == Key.End ? buckets.Length - 1 : i + direction;
-                while (next >= 0 && next < buckets.Length && buckets[next].Count == 0)
-                    next += direction;
-                Change(next < 0 || next >= buckets.Length ? i : next);
+                Change(e.Key == Key.Home ? 0 : e.Key == Key.End ? buckets.Length - 1 :
+                    Math.Clamp(i + (e.Key == Key.Left ? -1 : 1), 0, buckets.Length - 1));
                 break;
             case Key.Enter:
             case Key.Space:

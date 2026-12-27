@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -139,6 +140,14 @@ public partial class Dashboard
         return Tip(b, hint);
     }
     bool TightHero => ViewWidth - (compactNav ? 72 : 180) < 900;
+    internal static string OtherQuotaLabel(Limit window)
+    {
+        string name = MonitorRules.WindowLabel(window);
+        if (window.Left == 0)
+            return T($"{name}已耗尽", $"{name} quota exhausted");
+        string left = window.Left < .1 ? "<0.1%" : $"{window.Left:0.#}%";
+        return T($"{name}剩余 {left}", $"{name} · {left} left");
+    }
     FrameworkElement Metrics()
     {
         var t = stats;
@@ -157,25 +166,36 @@ public partial class Dashboard
             : past ? T("最后记录  ", "Last seen  ") + DateLabel(q.Stamp)
             : T($"{q.Reset.Local():MM/dd HH:mm} 重置", $"Resets {q.Reset.Local():MM/dd HH:mm}");
         string label = past ? T("历史" + (q?.Period ?? "额度"), "Past quota")
-            : English ? q?.Minutes switch
-            {
-                10080 => "Weekly",
-                300 => "5-hour",
-                _ => "Quota"
-            }
-            : q?.Period ?? "本周额度";
+            : q == null ? T("本周额度", "Quota") : MonitorRules.WindowLabel(q);
         clock = Txt("", 12, secondary);
         var used = q == null ? "" : T($"已用 {q.Used:0.#}%", $"{q.Used:0.#}% used");
         var description = offline && !past ? T("上次同步  ", "Synced  ") + DateLabel(q?.Stamp ?? 0)
             : past ? T("上次同步的快照", "Last snapshot") : estimate;
+        // Only the primary window drives the dial, forecast and accounting.
+        // Surface the tightest other constraint instead of a misleading forecast.
+        var windows = past || q == null ? null : ActiveLimits();
+        var other = windows is { Count: > 1 } && windows[0].Same(q) ? windows.Skip(1).MinBy(x => x.Left) : null;
+        UIElement detail = Txt(description, 12.5, strong);
+        string otherHint = "";
+        if (other != null)
+        {
+            string title = OtherQuotaLabel(other);
+            string color = QuotaInk(other.Left);
+            otherHint = title + T($"，{other.Reset.Local():MM/dd HH:mm} 重置", $". Resets {other.Reset.Local():MM/dd HH:mm}");
+            if (offline)
+                otherHint += "\n" + description;
+            detail = ButtonEl(Row(Txt(title, 13, color, true), Pad(Icon("next", color, 13), 3)),
+                OpenSpeed, otherHint + "\n" + T("查看额度监测", "Open quota monitor"), Clear, 0, 1);
+        }
         var text = Mid(Stack(
             FitMetric(Row(Txt(label, 14, W, true), Pad(Txt(used, 12.5, secondary), 8))),
-            Pad(FitMetric(Txt(description, 12.5, strong)), 0, 5),
+            Pad(FitMetric(detail), 0, 5),
             Pad(FitMetric(Txt(next, 12, secondary)), 0, 10),
             past ? FitMetric(Txt(T("非当前周期", "Past cycle"), 12, secondary)) : Pad(FitMetric(Row(Icon("time", secondary, 13), Pad(clock, 5))), 0, 2)));
         var cardHint = q?.Cards is { } cards ? T($" 可用重置卡 {cards} 张", $" Reset credits available {cards}") : "";
         var quota = Tip(Col("a *", Mid(Dial(q?.Left, tight ? 86 : 99)), Pad(text, tight ? 12 : 16)),
-            next + "\n" + (past ? T("该周期的最后一次额度记录", "Last reading for this cycle") : estimate) + "\n" + forecast?.Hint + cardHint);
+            (other == null ? "" : otherHint + "\n" + label + "  ") + next + "\n" +
+            (past ? T("该周期的最后一次额度记录", "Last reading for this cycle") : estimate) + "\n" + forecast?.Hint + cardHint);
         var hit = Txt(t.Hit == null ? T("无输入", "No input") : T("命中 " + Pct(t.Hit), Pct(t.Hit) + " cached"), 12.3, "#75EDD8", true);
         var use = Stack(FitMetric(Row(Icon("token", glyph, 17), Pad(Txt(T("Token 总量", "Total tokens"), 13.5, secondary, true), 7))),
             Pad(FitMetric(Txt(Num(t.All), tight ? 26 : 30, W, true)), 0, 6, 0, 7),

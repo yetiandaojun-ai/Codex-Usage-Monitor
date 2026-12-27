@@ -119,6 +119,12 @@ internal static class CliLocator
         }
     }
 
-    internal static string Resolve() =>
-        Detect(Selected) ?? throw new FileNotFoundException(T("未找到 codex.exe，请在「连接设置」中选择本机的 Codex 程序。", "Codex was not found. Select a local codex.exe in Connection settings."));
+    // Discovery is only a UI suggestion. An empty launch path never triggers a search.
+    internal static string Resolve()
+    {
+        var approved = Selected;
+        if (!IsExecutable(approved))
+            throw new FileNotFoundException(T("已确认的 codex.exe 不可用，请在「连接设置」中重新确认。", "The approved codex.exe is unavailable. Confirm a path in Connection settings."));
+        return Path.GetFullPath(approved);
+    }
 }

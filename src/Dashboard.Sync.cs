@@ -33,13 +33,47 @@ public partial class Dashboard
         nextScan = 0;
         SyncCurrent(true);
         Render();
-        if (!getting)
+        if (!getting && !HistoryOnly)
             _ = Poll();
         if (!reading)
             _ = Scan();
         Notify(IsSample ? T("已刷新模拟数据", "Sample data refreshed") : T("正在同步额度与用量…", "Updating usage and quota…"));
     }
     long loginVersion, loginChanged, nextLoginCheck;
+    bool loginUnverified;
+    void InvalidateLogin(long mark)
+    {
+        loginVersion = mark;
+        loginChanged = Now;
+        loginUnverified = true;
+        offline = true;
+        connectionEpoch++;
+        RebindWindows(Now);
+        SyncCurrent(true);
+        Render(true);
+    }
+    void ExpireQuota(long now)
+    {
+        if (live == null || live.Reset > now)
+            return;
+        var remaining = MonitorRules.Windows(live, liveWindows, now);
+        var next = Limit.Preferred(remaining);
+        if (!loginUnverified && next != null)
+        {
+            bool stale = offline;
+            SetActiveQuota(next, accounts.Find(accountId)?.Identity, remaining);
+            offline = stale;
+        }
+        else
+        {
+            live = null;
+            liveWindows.Clear();
+            RebindWindows(now);
+        }
+        nextPoll = 0;
+        SyncCurrent(true);
+        Render();
+    }
     void LaunchDemo() => LaunchMode(true);
     void LaunchLiveFromDemo() => LaunchMode(false);
     void LaunchMode(bool demo)
@@ -61,15 +95,12 @@ public partial class Dashboard
     {
         FloatTick();
         ExchangeTick();
-        if (Now >= nextLoginCheck)
+        if (!HistoryOnly && Now >= nextLoginCheck)
         {
             nextLoginCheck = Now + 3;
             long mark = source.LoginVersion();
-            if (mark > 0 && mark != loginVersion)
-            {
-                loginVersion = mark;
-                loginChanged = Now;
-            }
+            if (mark != loginVersion)
+                InvalidateLogin(mark);
         }
         if (loginChanged > 0 && Now > loginChanged && !getting)
         {
@@ -84,15 +115,8 @@ public partial class Dashboard
             daySelected = null;
             Render(true);
         }
-        if (live != null && live.Reset <= Now && Now >= renegotiateAfter)
-        {
-            live = null;
-            nextPoll = 0;
-            renegotiateAfter = Now + 60;
-            SyncCurrent(true);
-            Render();
-        }
-        if (Now >= nextPoll && !getting)
+        ExpireQuota(Now);
+        if (!HistoryOnly && Now >= nextPoll && !getting)
             _ = Poll();
         if (Now >= nextScan && !reading)
             _ = Scan();
@@ -100,29 +124,37 @@ public partial class Dashboard
     }
     async Task Poll()
     {
+        if (HistoryOnly || closing || getting)
+            return;
+        var startEpoch = connectionEpoch;
         getting = true;
         UpdateStatus();
         var version = source.LoginVersion();
         string? selected = CliLocator.Selected;
         try
         {
-            var (next, identity) = await Task.Run(() => source.ReadQuota(shutdown.Token, accounts.Salt));
+            var (next, identity, limits) = await Task.Run(() => source.ReadQuota(shutdown.Token, accounts.Salt));
             if (closing)
                 return;
-            if (version != source.LoginVersion() || selected != CliLocator.Selected)
+            if (startEpoch != connectionEpoch || HistoryOnly)
+                return;
+            long after = source.LoginVersion();
+            if (version != after || selected != CliLocator.Selected)
             {
-                offline = true;
-                loginChanged = Now;
+                InvalidateLogin(after);
                 return;
             }
-            SetActiveQuota(next, identity);
+            loginVersion = version;
+            loginChanged = 0;
+            loginUnverified = version < 0;
+            SetActiveQuota(next, loginUnverified ? null : identity, limits);
         }
-        catch (Exception) { offline = true; }
+        catch (Exception) { if (startEpoch == connectionEpoch && !HistoryOnly) offline = true; }
         finally
         {
             syncComplete = true;
             getting = false;
-            nextPoll = selected != CliLocator.Selected ? 0 : Now + (offline ? 60 : prefs.SyncSeconds);
+            nextPoll = startEpoch != connectionEpoch || selected != CliLocator.Selected ? 0 : Now + (offline ? 60 : prefs.SyncSeconds);
             nextScan = 0;
             if (!closing)
             {
@@ -134,8 +166,9 @@ public partial class Dashboard
             }
         }
     }
-    void SetActiveQuota(Limit next, string? identity)
+    void SetActiveQuota(Limit next, string? identity, List<Limit>? readings = null)
     {
+        liveWindows = readings ?? new() { next };
         var observed = accounts.Observe(identity, next);
         if (preview == null && source is ExampleUsageSource example && accounts.People.Count == 1)
             example.SeedOthers(accounts);
@@ -166,18 +199,58 @@ public partial class Dashboard
                     }
                     Notify(T("登录账号已切换，已返回用量概览。", "Account changed. Returned to Overview."));
                 }
-                if (page == 6 && accountFocus == accountId)
-                    accountFocus = observed == 0 ? null : observed;
+                // Account details are an explicit selection, independent of the next active login.
+                if (page == 6 && accountFocus.HasValue)
+                    Notify(T("登录账号已变化，仍显示原先选择的账号。", "Login changed. The selected account is pinned."));
             }
             SyncDefaultPlan(next);
         }
         accountId = observed;
         live = next;
         offline = false;
-        accountOverlap = accounts.Conflict(next);
+        RebindWindows(Now);
         archive.Observe(accountId, next);
     }
-    bool ViewConflict => picked == null ? accountOverlap : accounts.Conflict(picked);
+    bool ViewConflict => picked == null ? accountOverlap || (live != null && accountId == 0) : accounts.Conflict(picked);
+    long connectionEpoch;
+    void ResetConnectionState()
+    {
+        connectionEpoch++;
+        live = null;
+        latest = null;
+        accountId = 0;
+        accountOverlap = false;
+        liveWindows.Clear();
+        lastRequestFetch = 0;
+        loginChanged = 0;
+        loginUnverified = false;
+        nextLoginCheck = nextPoll = 0;
+        loginVersion = HistoryOnly ? 0 : source.LoginVersion();
+        offline = false;
+        syncComplete = HistoryOnly;
+        currentRows = new();
+        currentSum = new();
+        currentForRows = null;
+        picked = null;
+        period = 0;
+        accountFocus = null;
+        ResetSearch();
+        DataChanged();
+        if (HistoryOnly && page < 3)
+        {
+            page = 3;
+            Sidebar();
+            Header();
+        }
+    }
+    void RebindWindows(long now)
+    {
+        if (book == null)
+            return;
+        var raw = book.Windows(now);
+        accounts.BindWindows(raw, accountId == 0 ? live : null, now);
+        accountOverlap = live != null && (loginUnverified || accountId == 0 || accounts.Conflict(live) || !accounts.IsAvailable);
+    }
     Limit? Active() => MonitorRules.Resolve(live, accountOverlap ? null : latest, Now);
     async Task Scan()
     {
@@ -193,6 +266,9 @@ public partial class Dashboard
             if (closing)
                 return;
             latest = book.LocalLimit;
+            bool wasOverlap = accountOverlap;
+            RebindWindows(now);
+            changed |= wasOverlap != accountOverlap;
             if (latest != null && live != null && !live.Same(latest) && latest.Stamp > live.Stamp + 4 && !getting && now - lastRequestFetch > 25)
             {
                 nextPoll = 0;
@@ -215,8 +291,8 @@ public partial class Dashboard
             }
             if (closing)
                 return;
-            bool redraw = manual || changed || reloadNames || dailyDirty && page == 5 || !ready || fetchFailed ||
-               (viewing != null || picked != null || current != null) && viewing?.Same(picked ?? current) != true ||
+            bool redraw = manual || changed || reloadNames || dailyDirty && !mini && page == 5 || !ready || fetchFailed ||
+               !mini && (viewing != null || picked != null || current != null) && viewing?.Same(picked ?? current) != true ||
                lastPaint / 60 != now / 60;
             bool recount = changed || manual || !ready || fetchFailed;
             errors = book.Faults;
@@ -237,6 +313,7 @@ public partial class Dashboard
     void Compute()
     {
         long now = Now;
+        RebindWindows(now);
         var current = Active();
         windows = book.Windows(now, current);
         if (picked != null)

@@ -2,28 +2,31 @@
 
 ## From a clean checkout
 
-Use Windows x64, PowerShell 7 and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) selected by [global.json](global.json). The project uses WPF and Windows Forms. The .NET Desktop Runtime alone cannot compile it. An interactive Windows desktop is recommended for UI checks. You can contribute without a Codex account.
+Use Windows x64, PowerShell 7 and the [.NET SDK](https://dotnet.microsoft.com/download/dotnet/8.0) pinned to **8.0.424** in [global.json](global.json). Patch roll-forward is disabled so the SDK and linker match the dependency lock. The desktop runtime alone cannot compile WPF. Use an interactive desktop for previews. You can contribute without a Codex account.
 
 ```powershell
 dotnet --version
 pwsh -NoProfile -File ./scripts/check-source.ps1
+pwsh -NoProfile -File ./scripts/test-release-inputs.ps1
 pwsh -NoProfile -File ./scripts/build.ps1
 pwsh -NoProfile -File ./scripts/test.ps1 -NoBuild -IncludePreview
 .\artifacts\build\CodexUsageMonitor.exe --demo
 ```
 
-The build restores [locked packages](src/packages.lock.json) with NuGet auditing. Internet access may be needed for restore and advisory data. Run `scripts/test.ps1` without `-NoBuild` to rebuild. To update package versions intentionally, review the NuGet metadata and notices, run `dotnet restore src/UsageDesk.csproj --force-evaluate` and review the lockfile diff. Do not bypass the audit to get a passing build.
+These checks also work in the extracted source ZIP. By default, the build restores [locked packages](src/packages.lock.json) with NuGet auditing. Restore and advisory data may require network access. Run `scripts/test.ps1` without `-NoBuild` to rebuild. With the SDK and all required packages cached, add `-Offline` to `build.ps1`, `test.ps1` or `package.ps1`. This keeps locked restore, uses an empty local feed and skips the advisory check. CI still needs the online audit.
+
+For intentional dependency changes, review the NuGet metadata and notices, run `dotnet restore src/UsageDesk.csproj --force-evaluate` and inspect the lockfile diff.
 
 ## Test contract
 
-Source files in [tests](tests/README.md) are compiled into the application for offline checks of the shipped binary. Each test run gets a fresh path under `artifacts/test/`.
+Top-level C# files in [tests](tests/README.md) are compiled into the application for offline checks of the shipped binary. Each test run gets a fresh path under `artifacts/test/`.
 
 | CLI | Expected behavior |
 | --- | --- |
 | `--verify <file.json>` | Runs synthetic accounting, scope, forecast, snapshot, alert, project, task, CLI and pricing tests. Success is exit 0 and JSON with tests=passed and mode=offline. |
 | `--preview <prefix>` | Renders synthetic WPF views and tests navigation, exports and native window state. Check exit 0 and a fresh .ok.txt containing PASS. Failures write .error.txt when possible. |
 | `--demo` | Opens an interactive, in-memory workspace with generated sessions. |
-| `--verify-live <file.json>` | Explicit real-account diagnostic. Reads local data, can use the network, and writes private output. Never include it in a build or CI workflow. |
+| `--verify-live <file.json>` | Requires prior approval of the local profile and executable. Reads real usage, can use the network and writes private output. Never include it in a build or CI workflow. |
 
 Use absolute output paths. The GUI executable is a Windows application. In PowerShell, use `Start-Process -Wait -PassThru` when you need its exit code. A second preview instance returns 2. Invalid arguments return 64. An unsuccessful check returns 1.
 
@@ -41,13 +44,17 @@ Keep per-request data separate from the account's shared quota. Check duplicated
 
 ## Packages and checks
 
+Use Git with a clean checkout at the local tag matching the project version. For this candidate `-Tag` defaults to `v3.3.0`. A source ZIP has no Git history and supports the build and test commands above.
+
 ```powershell
-pwsh -NoProfile -File ./scripts/package.ps1
+pwsh -NoProfile -File ./scripts/package.ps1 -Tag v3.3.0
 ```
 
-This creates the portable and lite Windows ZIPs and a SHA256SUMS file under `artifacts/release/`. Each ZIP is extracted, compared against its bundle and tested. The portable archive includes the .NET runtime and its notices. Package creation is local.
+The script exports the tagged commit, compares the source ZIP inventory with the tag, and builds and tests the extracted source. It checks the SDK, version and MSBuild `Compile` inputs against the source manifest. [The isolation test](scripts/test-release-inputs.ps1) exercises ignored backup and extra source files in a temporary fixture. Keep private data out of source folders even when Git ignores it.
 
-[CI](.github/workflows/ci.yml) runs on pull requests, main pushes and manual dispatch. [Package checks](.github/workflows/release.yml) also run for version tags or manual dispatch. They only retain build artifacts, with no repository write permission or automatic release publication. A tag must match the project version, e.g. `v3.2.1`.
+Look under `artifacts/release/` for `CodexUsageMonitor-3.3.0-source.zip`, the `win-x64-portable` and `win-x64-lite` ZIPs and a three-entry `SHA256SUMS`. Both Windows packages are extracted, checked against their bundles and tested. The portable archive includes runtime notices.
+
+[CI](.github/workflows/ci.yml) covers pull requests, main pushes and manual dispatch. [Package checks](.github/workflows/release.yml) require a matching version tag, including on manual dispatch. They verify three hashes and rebuild from the source ZIP with cached dependencies. They retain workflow artifacts without publishing a release.
 
 ## Before a pull request
 
@@ -58,4 +65,6 @@ This creates the portable and lite Windows ZIPs and a SHA256SUMS file under `art
 
 ## 中文快速说明
 
-请使用 Windows x64、PowerShell 7 和 global.json 匹配的 SDK。上方三条构建、测试、打包命令均可在根目录运行。测试默认无需登录。涉及统计口径时请同时验证缓存、重复请求和未知价格。涉及界面时请验证中英文、深浅色、放大字号和窄窗口。联网汇率和登录启动的测试使用模拟数据，不应联网或更改真实启动项。公开资料请只使用演示数据。不要把真实对账命令加入自动化或提交任何测试输出。
+在 Windows x64 安装 PowerShell 7 和 .NET SDK 8.0.424。源码 ZIP 解压后可执行上方检查、构建和测试命令。依赖已缓存时，构建、测试与打包脚本可加 `-Offline`。离线仍锁定依赖，跳过 NuGet 安全公告检查。
+
+打包需要干净的 Git 工作树，当前提交须与本地 `v3.3.0` 标签一致。两个 Windows 包从核对过的源码 ZIP 构建。脚本只在本地生成三个 ZIP 与 `SHA256SUMS`。回归测试只用合成数据，真实对账命令和输出不得进入自动化或提交记录。

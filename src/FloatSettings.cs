@@ -188,9 +188,10 @@ internal static class FloatTests
         Check(FloatRules.ResizeAtEdge(top, page.Size, a, true).TopLeft == top.TopLeft, "keep top-left anchor");
         Check(a.Contains(FloatRules.ResizeAtEdge(new Rect(50, 50, 390, 200), page.Size, a)), "fit after display change");
         var screen = new System.Drawing.Rectangle(0, 0, 1920, 1080);
-        Check(FloatRules.Fullscreen(screen, screen), "fullscreen");
-        Check(!FloatRules.Fullscreen(new System.Drawing.Rectangle(0, 0, 1920, 1040), screen), "visible taskbar");
-        Check(!FloatRules.Fullscreen(new System.Drawing.Rectangle(1920, 0, 1920, 1080), screen), "other display");
+        const int popup = unchecked((int)0x90000000);
+        Check(FloatRules.Fullscreen(screen, screen, screen, popup), "fullscreen");
+        Check(!FloatRules.Fullscreen(new System.Drawing.Rectangle(0, 0, 1920, 1040), screen, screen, popup), "visible taskbar");
+        Check(!FloatRules.Fullscreen(screen, screen, new System.Drawing.Rectangle(1920, 0, 1920, 1080), popup), "other display");
         var test = new Preferences { FloatOpacity = -2, FloatScale = double.NaN };
         Check(test.FloatOpacity == .5 && test.FloatScale == 1, "invalid stored settings");
         test.FloatScale = 2;

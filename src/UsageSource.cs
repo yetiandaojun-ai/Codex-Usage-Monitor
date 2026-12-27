@@ -12,7 +12,7 @@ internal interface IUsageSource
 {
     Journal OpenJournal();
     long LoginVersion();
-    Task<(Limit Reading, string? Identity)> ReadQuota(CancellationToken stop, string salt);
+    Task<(Limit Reading, string? Identity, List<Limit> Windows)> ReadQuota(CancellationToken stop, string salt);
     Dictionary<string, string> ReadTitles();
 }
 
@@ -28,7 +28,7 @@ internal sealed class LocalUsageSource : IUsageSource
         catch (IOException) { return -1; }
         catch (UnauthorizedAccessException) { return -1; }
     }
-    public Task<(Limit Reading, string? Identity)> ReadQuota(CancellationToken stop, string salt) =>
+    public Task<(Limit Reading, string? Identity, List<Limit> Windows)> ReadQuota(CancellationToken stop, string salt) =>
         Quota.FetchAccount(stop, salt);
     public Dictionary<string, string> ReadTitles() => LocalTitles.Read();
 }
@@ -39,10 +39,10 @@ internal sealed class ExampleUsageSource : IUsageSource
     public ExampleUsageSource(long now) => data = SampleWorkspace.Create(now);
     public Journal OpenJournal() => new(data);
     public long LoginVersion() => 0;
-    public Task<(Limit Reading, string? Identity)> ReadQuota(CancellationToken stop, string salt)
+    public Task<(Limit Reading, string? Identity, List<Limit> Windows)> ReadQuota(CancellationToken stop, string salt)
     {
         stop.ThrowIfCancellationRequested();
-        return Task.FromResult<(Limit, string?)>((data.Active, "sample-01"));
+        return Task.FromResult<(Limit, string?, List<Limit>)>((data.Active, "sample-01", new() { data.Active }));
     }
     public Dictionary<string, string> ReadTitles() => new(data.Titles);
     public void SeedOthers(AccountLedger accounts)

@@ -234,7 +234,7 @@ public partial class Dashboard
             SetPending(since, now + 1);
         if (dailyDirty)
         {
-            dayBreakdown = DailySnapshot(windows, dayPlan, since, now, q => book.Collect(q, now));
+            dayBreakdown = DailySnapshot(windows.Where(q => !accounts.Conflict(q)).ToList(), dayPlan, since, now, q => book.Collect(q, now));
             dayRows = dayBreakdown.SelectMany(p => p.Rows).OrderBy(e => e.Time).ThenBy(e => e.Id, StringComparer.Ordinal).ToList();
             dailyDirty = false;
         }

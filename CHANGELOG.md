@@ -1,5 +1,21 @@
 # Changelog / 更新日志
 
+## 3.3.0 · 本地候选版 / Local release candidate
+
+**升级前**　请从托盘退出旧版并备份助手数据。各 `CODEX_HOME` 目录分别授权，首次启用时只导入已确认全部属于该目录的旧档案。原件保留。仅查看历史无需运行 Codex。要同步额度，需确认程序完整路径。详见[升级和恢复](docs/installation.md)。
+
+- **账号和请求**　按响应去重后匹配原始周期。无效快照阻断后续回填。身份未确认时保留旧账号读数。冲突记录暂停分账号计量与导出，任务 CSV 保存前再次核对范围。
+- **本机数据**　设置读取失败时阻止覆盖。旧任务、额度轨迹和提醒按账号账本代际隔离。月报固定归档时区，独立记录每月每周期末次观测。扫描完整时可撤回错误汇总，覆盖不全时保留旧值并提示。
+- **统计和提醒**　识别字段重排后的日志，无效速度档标为未定价。F5 深度复查普通和压缩日志。任务支持超过十分钟的迟到修正。短窗口与周额度分别提示，切回账号后重新取样，估算时同时核对请求时间和额度观测时间。
+- **桌面和验证**　改进全屏避让和极简悬浮窗刷新。图表向读屏工具提供选中点的值。加入协议回放与边界回归。固定 SDK，从同一标签生成三个 ZIP 及校验文件。
+
+**Before upgrading**　Back up the monitor’s data. Approve each data folder separately. Import an old profile only if all its records belong there. Originals are kept. Local history works without the CLI. Quota sync requires approval of the executable path.
+
+- Deduplicate before grouping periods, stop matches across invalid readings and preserve confirmed account cards during identity failures. Block ambiguous attribution and recheck task exports before saving.
+- Protect unreadable settings and separate account history by ledger generation. Keep a fixed archive time zone. Record monthly closing readings independently of requests. Correct covered dates and flag partial scans.
+- Read reordered log fields, mark invalid speed tiers as unpriced and replay plain and compressed logs on F5. Recheck late task usage beyond ten minutes. Separate quota windows and align request and reading times after account switches.
+- Refine full-screen handling and compact view refreshes. Expose selected chart values to accessibility tools. Add protocol replay and regression checks. Build the source, portable and lite ZIPs from one tagged commit with a pinned SDK and a shared checksum manifest.
+
 ## 3.2.1 · Accounting and window fixes
 
 - Keep usage groups and filters stable during live resizing. Restore the previous window size after maximizing or switching to the floating window. Fix the last floating page, empty accounts and edge docking.

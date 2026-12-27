@@ -41,7 +41,7 @@ public partial class Dashboard : Window
         get; private set;
     }
     Tariff tariff;
-    readonly Preferences prefs;
+    Preferences prefs;
     readonly string? preview;
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
     readonly CancellationTokenSource shutdown = new();
@@ -72,8 +72,9 @@ public partial class Dashboard : Window
         source = demo || path != null ? new ExampleUsageSource(Now) : new LocalUsageSource();
         tariff = IsSample ? Tariff.Embedded() : Tariff.Load();
         Title = IsSample ? T("Codex Usage Monitor · 演示", "Codex Usage Monitor · Demo") : "Codex Usage Monitor";
-        archive = MeterArchive.Open(IsSample ? null : Path.Combine(Paths.Local, "quota-trail-v3.json"));
-        accounts = AccountLedger.Load(IsSample ? null : Path.Combine(Paths.Local, "accounts-v1.json"));
+        // No persistent history may be opened or updated before profile consent.
+        archive = MeterArchive.Open(null);
+        accounts = AccountLedger.Load(null);
         if (IsSample)
             accounts.Salt = "offline-sample-31";
         ratesBad = tariff.Warning != null;
@@ -119,14 +120,24 @@ public partial class Dashboard : Window
             if (preview == null && Environment.GetCommandLineArgs().Contains("--accounts"))
                 page = 6;
             Build();
-            if (!ShowWelcomeIfNeeded())
+            if (!RecoverSettings() || !ShowWelcomeIfNeeded() || !InitializeProfile())
             {
                 closing = true;
                 Close();
                 return;
             }
-            book = source.OpenJournal();
-            loginVersion = source.LoginVersion();
+            try
+            {
+                book = source.OpenJournal();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                MessageBox.Show(this, T("无法创建本地索引，请检查目录权限。", "Could not open the local index. Check folder permissions."), Title);
+                closing = true;
+                Close();
+                return;
+            }
+            loginVersion = HistoryOnly ? 0 : source.LoginVersion();
             if (preview == null)
                 SetupTray();
             if (preview != null)
@@ -149,7 +160,16 @@ public partial class Dashboard : Window
                 Close();
                 return;
             }
-            if (prefs.StartMini)
+            if (HistoryOnly)
+            {
+                syncComplete = true;
+                if (page == 0)
+                    page = 3;
+                Header();
+                Sidebar();
+                Render(true);
+            }
+            if (prefs.StartMini && !HistoryOnly)
                 ToggleMini();
             timer.Tick += (_, _) => Tick();
             timer.Start();
@@ -177,7 +197,7 @@ public partial class Dashboard : Window
                 Hide();
                 return;
             }
-            if (!IsSample && prefs.LocalAccess)
+            if (!IsSample && prefs.LocalAccess && profileReady && !prefs.SaveBlocked)
             {
                 SaveBounds();
                 prefs.Save();
@@ -440,7 +460,7 @@ public partial class Dashboard : Window
     }
     bool Save()
     {
-        if (IsSample || prefs.Save())
+        if (IsSample || (prefs.LocalAccess && !prefs.SaveBlocked && prefs.Save()))
             return true;
         Notify(T("无法保存偏好，设置仅在本次生效", "Couldn't save preferences. Changes apply to this session."));
         return false;
@@ -453,6 +473,11 @@ public partial class Dashboard : Window
     }
     void UpdateStatus()
     {
+        if (mini)
+        {
+            UpdateMiniSync();
+            return;
+        }
         var q = Active();
         if (headerAccount != null)
         {
@@ -474,21 +499,26 @@ public partial class Dashboard : Window
         UpdateSettingsStatus();
         if (netStatus != null)
         {
-            netStatus.Text = IsSample ? T("演示模式", "Demo") : getting ? T("同步中…", "Syncing…") : q == null ? T("额度未同步", "No quota") : fallback ? T("上次快照", "Snapshot") : T("已连接", "Connected");
+            netStatus.Text = HistoryOnly ? T("仅本机历史", "Local only") : IsSample ? T("演示模式", "Demo") : getting ? T("同步中…", "Syncing…") : q == null ? T("额度未同步", "No quota") : fallback ? T("上次快照", "Snapshot") : T("已连接", "Connected");
             netStatus.Foreground = B(offline || q == null ? Warm : Teal);
             if (syncDot != null)
                 syncDot.Fill = B(getting ? Blue : offline || q == null ? Gold : Sea);
         }
         if (footer != null)
             footer.Text = IsSample ? T("演示模式  ·  未连接本机账号", "Demo  ·  No local account connected") : !ready ? T("本机统计准备中", "Preparing local usage") : T($"本机 {Clock(lastCheck)}    额度 {Clock(live?.Stamp ?? 0)}", $"Local {Clock(lastCheck)}    Quota {Clock(live?.Stamp ?? 0)}") + (fallback && q != null ? T("（上次同步）", " (cached)") : "");
-        if (mini)
-            UpdateMiniSync();
+
         if (clock != null)
             clock.Text = q == null ? T("等待额度数据", "Waiting for quota") : Duration(q.Reset - Now);
         if (statusMsg != null)
         {
             string msg = noticeUntil > Now ? notice! : fetchFailed ? T("读取失败，正在重试", "Read failed, retrying") : offline ? T("额度查询失败，点击查看", "Quota unavailable") : ratesBad ? T("价格已回退，点击查看", "Using fallback prices") : alertError ?? (errors > 0 ? T($"{errors} 处读取异常", $"{errors} read errors") : stats.Unpriced > 0 ? T($"{stats.Unpriced} 笔未定价", $"{stats.Unpriced} unpriced") : unknown > 0 ? T($"{unknown} 笔待确认", $"{unknown} pending") : IsSample ? T("模拟数据", "Sample data") : T("用量已同步", "Synced"));
-            if (accountOverlap && picked == null && page < 3 && noticeUntil <= Now)
+            if (prefs.SaveBlocked)
+                msg = T("设置只读，请重新打开以恢复", "Settings read-only. Reopen to recover.");
+            else if (HistoryOnly && noticeUntil <= Now)
+                msg = T("仅本地记录，未查询账号", "Local history only");
+            else if (accountId == 0 && live != null && noticeUntil <= Now)
+                msg = T("身份未确认，已隔离账号统计", "Unverified account. Usage isolated.");
+            else if (accountOverlap && picked == null && page < 3 && noticeUntil <= Now)
                 msg = T("周期归属冲突，未计入用量", "Cycle conflict. Usage excluded.");
             statusMsg.Text = msg;
             statusMsg.ToolTip = msg;

@@ -22,9 +22,22 @@ public partial class Dashboard
     List<ResourceSlot> BuildResourceSlots(IEnumerable<AccountPeriod> source)
     {
         long now = Now;
+        AccountPeriod Choose(IEnumerable<AccountPeriod> periods)
+        {
+            var active = periods.FirstOrDefault(IsActiveAccount);
+            if (active != null)
+                return active;
+            var latest = periods.MaxBy(p => p.Window.Stamp)!;
+            // A secondary reading can outlive a weekly reset. Once a weekly
+            // cycle exists again, losing focus must not select the short one.
+            var concurrent = periods.Where(p => p.Window.Reset > now &&
+                p.Window.Plan == latest.Window.Plan && p.Window.Start <= now + 30);
+            return concurrent.OrderByDescending(p => p.Window.Minutes == 10080)
+                .ThenByDescending(p => p.Window.Minutes)
+                .ThenByDescending(p => p.Window.Stamp).FirstOrDefault() ?? latest;
+        }
         var choices = source.Where(p => p.Owner != null).GroupBy(p => p.Owner!.Id)
-            .Select(g => g.FirstOrDefault(IsActiveAccount) ?? g.MaxBy(p => p.Window.Stamp)!)
-            .ToList();
+            .Select(g => Choose(g)).ToList();
         var rows = new List<ResourceSlot>(choices.Count);
         foreach (var p in choices)
         {

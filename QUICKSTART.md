@@ -1,14 +1,21 @@
-# Codex Usage Monitor 3.2.1
+# Codex Usage Monitor 3.3.0
 
 Windows x64 · 非 OpenAI 官方应用 · Independent community tool
 
-解压整个文件夹，运行 **CodexUsageMonitor.exe**。首次启动可先选简体中文或 English，再选「进入演示」或「启用本机数据」。演示数据在内存中生成，不用登录。使用本机模式前，请确认界面显示的程序路径指向受信任的 codex.exe。
+将独立版或轻量版完整解压，运行 **CodexUsageMonitor.exe**。可选简体中文或 English。
 
-- 快捷键 **Ctrl + M** 切换悬浮窗，**F5** 刷新，**Ctrl + F** 搜索会话，**Esc** 返回。
-- 使用「偏好设置 → 常规 → 连接设置」重新检测或选择程序。悬浮窗鼠标穿透开启后，可单击托盘图标恢复。
-- 只有当前账号可以主动查询，其余账号显示快照。API 等值和剩余预测仅供参考。
-- 在「外观」里独立调整字体、字号、主界面缩放和主题。登录启动和联网汇率默认关闭，可分别在「常规」和「数据与汇率」开启。
+| 选择 / Choice | 会发生什么 / What happens |
+| --- | --- |
+| 进入演示 · Try demo | 内存模拟数据，无需登录。Generated data, no sign-in. |
+| 仅查看本机历史 · Local history only | 读取已确认目录的记录并保存索引，不启动 Codex。Index logs in the approved folder without launching Codex. |
+| 连接并同步 · Connect and sync | 另需确认可信的 `codex.exe` 完整路径，查询账号和额度可能联网。Also approve the full path to a trusted CLI. Account and quota checks may go online. |
 
-Extract the entire archive and start **CodexUsageMonitor.exe**. Select English or Simplified Chinese. Choose **Try demo** to explore generated data. Review the Codex executable before choosing **Use local data**. Change the font, text size, zoom and theme under **Appearance**. Sign-in startup and online currency conversion are optional and off by default. Use **Ctrl + M** for the floating window and **F5** to refresh. To cancel mouse pass-through, click the tray icon.
+**升级时**　每个 `CODEX_HOME` 单独授权。旧档案仅在首次勾选确认后导入。来源混杂或不明时请跳过。可到「偏好设置 → 常规 → 连接设置」更换程序或切换为仅查看历史。
+
+**常用操作**　按 **Ctrl + M** 切换悬浮窗，单击托盘图标撤销鼠标穿透。**F5** 深度复查日志，**Ctrl + F** 搜索会话，**Esc** 返回。API 等值与剩余预测仅供参考。
+
+Extract the entire Windows package, start **CodexUsageMonitor.exe** and choose a language. Each `CODEX_HOME` needs separate approval. On first use, import older records only if they all belong to this folder. To change mode or CLI path, open **General → Connection settings**.
+
+Use **Ctrl + M** to toggle the floating window. Click the tray icon to cancel click-through. Press **F5** to reread local logs, **Ctrl + F** to find a session and **Esc** to go back. API equivalents and forecasts are estimates.
 
 [安装与排错 · Installation](docs/installation.md) · [隐私说明 · Privacy](docs/privacy.md) · [MIT](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.txt)

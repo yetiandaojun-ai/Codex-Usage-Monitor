@@ -33,8 +33,21 @@ public partial class Dashboard
         (ratio is > 0 and < .01m ? T("<0.01 倍", "<0.01×") : ratio.ToString("0.##", US) + T(" 倍", "×")) : "—";
     static string MonthlyHit(MonthData m) => m.Inputs > 0 ? Pct(100d * m.Cached / m.Inputs) : "—";
     static string MonthlyPeriodMean(MonthData m) => m.Periods > 0 ? Pct(m.Used / m.Periods) : "—";
-    static string MonthlyRange(MonthData m) => m.First > 0 && m.Last > 0 ? DateLabel(m.First) + T(" 至 ", " – ") + DateLabel(m.Last) : T("暂无本机请求", "No local requests");
-    internal static string MonthlySummary(MonthData m, decimal fee)
+    static string MonthlyDate(MonthData m, long stamp) =>
+        TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeSeconds(stamp), m.Zone).ToString(T("MM/dd HH:mm", "MMM d HH:mm"), US);
+    static string MonthlyBasis(MonthData m, decimal usdCny)
+    {
+        var text = T("归档时区 ", "Archive time zone  ") + m.Zone.Id;
+        if (usdCny > 0)
+            text += T("  ·  按当前汇率折算  ", "  ·  Current conversion  ") + "1 USD = " + usdCny.ToString("0.0000####", US) + " CNY";
+        if (m.MixedRates)
+            text += T("  ·  本月包含不同版本的美元费率。", "  ·  Includes multiple USD rate cards.");
+        if (m.Partial)
+            text += T("  ·  30 天扫描边界日仅覆盖部分时段，数据待核验。", "  ·  The first day in the 30-day window is only partially covered. Totals may be incomplete.");
+        return text;
+    }
+    static string MonthlyRange(MonthData m) => m.First > 0 && m.Last > 0 ? MonthlyDate(m, m.First) + T(" 至 ", " – ") + MonthlyDate(m, m.Last) : T("暂无本机请求", "No local requests");
+    internal static string MonthlySummary(MonthData m, decimal fee, decimal usdCny = 0)
     {
         var text = new StringBuilder();
         text.AppendLine(T("Codex 用量月报  ·  ", "Codex monthly usage  ·  ") + m.Month);
@@ -47,6 +60,12 @@ public partial class Dashboard
         string amount = m.Calls <= 0 || m.Calls == m.Unpriced ? MonthlyUSD(m) :
             "$" + m.Cost.ToString("0.00##########################", US) + (m.Unpriced > 0 ? "*" : "");
         text.AppendLine(T($"API 等值 {amount}    当月订阅支出 {(fee > 0 ? USD(fee) : "未设置")}", $"API equivalent  {amount}    Subscription spend  {(fee > 0 ? USD(fee) : "Not set")}"));
+        text.AppendLine(MonthlyBasis(m, usdCny));
+        if (usdCny > 0 && m.Calls > m.Unpriced)
+        {
+            string cny = "¥" + (m.Cost * usdCny).ToString("0.00##########################", US) + (m.Unpriced > 0 ? "*" : "");
+            text.AppendLine(T("API 等值约 ", "Approximate API equivalent  ") + cny);
+        }
         text.AppendLine(T("API 等值与订阅支出之比  ", "API equivalent / subscription spend  ") + MonthlyRatio(m, fee));
         text.AppendLine(T($"额度周期 {m.Periods} 个    月内末次快照平均已用 {MonthlyPeriodMean(m)}", $"Quota cycles  {m.Periods}    Average used at last reading in month  {MonthlyPeriodMean(m)}"));
         text.AppendLine(T("额度快照可能包含上月和其他设备的消耗。API 等值仅按本机可用记录估算，不代表实际扣款。", "Quota readings may include previous months or other devices. API equivalents estimate the cost of local requests and do not reflect actual charges."));
@@ -61,9 +80,12 @@ public partial class Dashboard
             Notify(T("暂时没有可导出的月报", "No monthly report to export"));
             return;
         }
-        string snapshot = MonthlySummary(m, MonthlySpendFor(m.Month));
+        string snapshot = MonthlySummary(m, MonthlySpendFor(m.Month), tariff.UsdCny);
+        if (!string.IsNullOrEmpty(MonthWarning))
+            snapshot += MonthWarning + Environment.NewLine;
         var picker = new SaveFileDialog { Title = T("导出匿名月报", "Export anonymized report"), FileName = T("Codex月报-", "Codex-monthly-") + m.Month, Filter = T("文本文件|*.txt", "Text files|*.txt") };
-        if (picker.ShowDialog(this) != true)
+        var ticket = PrepareExport(true);
+        if (ticket == null || picker.ShowDialog(this) != true || !ConfirmExport(ticket))
             return;
         try
         {
@@ -162,7 +184,7 @@ public partial class Dashboard
         older.IsEnabled = index < months.Count - 1;
         var newer = Tool("next", T("下一份月报", "Next report"), () => Select(index - 1));
         newer.IsEnabled = index > 0;
-        var title = Row(older, Pad(Txt(m.Month, 17, Ink, true), 8, 0, 8), newer, Pad(Chip(m.Month == DateTime.Today.ToString("yyyy-MM", US) ? T("本月累计", "To date") : T("历史月报", "Past month")), 8));
+        var title = Row(older, Pad(Txt(m.Month, 17, Ink, true), 8, 0, 8), newer, Pad(Chip(m.Month == TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeSeconds(Now), m.Zone).ToString("yyyy-MM", US) ? T("本月累计", "To date") : T("历史月报", "Past month")), 8));
         if (index > 0)
             title.Children.Add(Pad(ButtonEl(Txt(T("回到最新", "Latest"), 12.5, Purple, true), () => Select(0), T("回到最新月报", "Go to latest report"), Clear, 6, 4), 9));
         var span = T("本机全部账号   ·   ", "All accounts  ·  ") + MonthlyRange(m);
@@ -187,7 +209,7 @@ public partial class Dashboard
             Tip(Stack(Txt(T("周期平均已用", "Avg. quota used"), 12, Sub), Pad(Txt(MonthlyPeriodMean(m), 17, Teal, true), 0, 5)),
                 T($"共 {m.Periods} 个周期，按每个周期在月内的最后一份额度快照取平均。", $"Average of the last quota readings in this month across {m.Periods} cycles.")), Mid(edit));
 
-        var readings = monthStore?.Readings(m.Month) ?? Array.Empty<Limit>();
+        var readings = monthView?.Readings(m.Month) ?? Array.Empty<Limit>();
         var groups = readings.GroupBy(q => MonthlyOwner(q, accounts))
             .OrderByDescending(g => g.Key == accountId && accountId > 0)
             .ThenByDescending(g => g.Max(q => q.Stamp)).ToList();
@@ -210,17 +232,21 @@ public partial class Dashboard
                 double avg = g.Average(x => x.Used);
                 var used = Col("* 60", Bar(avg / 100, g.Key <= 0 ? Dim : Blue, 6), End(Txt($"{avg:0.#}%", 12.5, Ink, true)));
                 var row = Col(spec, Tip(Txt(name, 13, g.Key < 0 ? Warm : g.Key == 0 ? Sub : Ink, true), name), End(Txt(N(g.Count()), 12.5)),
-                    Pad(used, 24), End(Txt($"{g.Max(x => x.Used):0.#}%", 12.5)), End(Txt(DateLabel(g.Max(x => x.Stamp)), 12, Sub)));
+                    Pad(used, 24), End(Txt($"{g.Max(x => x.Used):0.#}%", 12.5)), End(Txt(MonthlyDate(m, g.Max(x => x.Stamp)), 12, Sub)));
                 row.Height = 42;
                 ledger.Children.Add(Pad(row, 6, 0, 6));
             }
         }
-        var note = Txt(T("每个周期仅取所选月份内最后一次用量快照，按现有账号关联分组。已用比例可能包含上月或其他设备的消耗。首次运行时历史数据可能不全。", "Each cycle uses its last reading in the selected month and its current account link. Readings can include earlier months or other devices. Local history may be incomplete."), 12, Sub);
+        var note = Txt(MonthlyBasis(m, tariff.UsdCny) + "\n" + T("每个周期仅取所选月份内最后一次用量快照，按现有账号关联分组。已用比例可能包含上月或其他设备的消耗。首次运行时历史数据可能不全。", "Each cycle uses its last reading in the selected month and its current account link. Readings can include earlier months or other devices. Local history may be incomplete."), 12, Sub);
         note.TextWrapping = TextWrapping.Wrap;
         note.LineHeight = Math.Max(20, note.FontSize * 1.55);
         var panel = Stack(heading, Pad(Rows("126", cards), 0, 14), Pad(PanelCard(spend, 16), 0, 16), Pad(PanelCard(ledger, 16), 0, 16), Pad(note, 3, 10, 3, 5));
         if (!string.IsNullOrWhiteSpace(MonthWarning))
-            panel.Children.Insert(0, Pad(Txt(MonthWarning, 12.5, Warm, true), 2, 0, 2, 7));
+        {
+            var warning = Txt(MonthWarning, 12.5, Warm, true);
+            warning.TextWrapping = TextWrapping.Wrap;
+            panel.Children.Insert(0, Pad(warning, 2, 0, 2, 7));
+        }
         return panel;
     }
 }

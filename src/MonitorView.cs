@@ -70,6 +70,21 @@ public partial class Dashboard
         var b = FullRow(content, OpenSpeed, T("查看用量速度、预测和异常记录", "View usage rates, forecasts and alerts") + "\n" + p.Hint, 42);
         return Box(b, Card, 10, 0, Line);
     }
+    FrameworkElement WindowBalances()
+    {
+        var balances = Stack();
+        foreach (var q in ActiveLimits().OrderBy(x => x.Minutes))
+        {
+            var tone = q.Left <= prefs.LowLimit ? Warm : Teal;
+            string amount = T($"已用 {q.Used:0.#}% · 剩余 {q.Left:0.#}%", $"{q.Used:0.#}% used · {q.Left:0.#}% left");
+            string state = q.Left <= 0 ? T("限用至 ", "Blocked until ") : T("重置 ", "Resets ");
+            balances.Children.Add(Pad(Col("1* 1.5* a", Txt(MonitorRules.WindowLabel(q), 13, Ink, true),
+                Txt(amount, 13, tone, true), End(Txt(state + DateLabel(q.Reset), 12.5, q.Left <= 0 ? Warm : Sub))), 2, 5, 2, 5));
+        }
+        if (fallback)
+            balances.Children.Add(AccountNote(T("上次同步的快照，当前状态可能已变化。", "Last synced readings. Status may have changed."), Warm));
+        return PanelCard(balances, 12);
+    }
     UIElement MonitoringView()
     {
         var q = Active();
@@ -78,7 +93,7 @@ public partial class Dashboard
         if (q == null)
             return Stack(Empty(T("尚未确认当前账号，请刷新额度后重试。", "Refresh the quota to confirm the current account.")), Pad(SurgePanel(), 0, 13));
         if (accountOverlap)
-            return Empty(T("当前账号的周期归属冲突，无法可靠估算。", "A cycle matches multiple accounts. Forecast unavailable."));
+            return Stack(WindowBalances(), Empty(T("当前账号的周期归属冲突，无法可靠估算。", "A cycle matches multiple accounts. Forecast unavailable.")));
         if (monitorTab == 1)
             return EfficiencyPanel(q);
         var minutes = paceSpans[speedRange];
@@ -87,7 +102,7 @@ public partial class Dashboard
         var control = Switcher(new[] { T("15 分钟", "15 min"), T("1 小时", "1 hr"), T("3 小时", "3 hr") }, speedRange, i => { speedRange = i; Render(); }, true);
         var accountTag = Tip(Chip(ActiveAccountLabel()), ActiveAccountLabel());
         accountTag.MaxWidth = 136;
-        var heading = Col("* a", Row(Txt(T("实时消耗", "Usage rate"), 16, Ink, true), Pad(accountTag, 9), Pad(Txt(q.Title, 12.5, Sub), 8)), control);
+        var heading = Col("* a", Row(Txt(T("实时消耗", "Usage rate"), 16, Ink, true), Pad(accountTag, 9), Pad(Txt(MonitorRules.WindowLabel(q), 12.5, Sub), 8)), control);
         var paceStats = Col("* 14 * 14 *", SpeedBox(T("Token / 分钟", "Tokens/min"), Num(speed.TokensPerMinute), T($"{N(measured.Calls)} 次请求", $"{N(measured.Calls)} requests"), Purple), new Grid(),
             SpeedBox(T("API 等值 / 小时", "Est. USD/hr"), PaceCost(speed), T("本时段 ", "In range  ") + Cash(measured), Teal), new Grid(),
             SpeedBox(T("额度消耗 / 小时", "Quota used / hr"), speed.QuotaPerHour is { } rate ? T($"{rate:0.##} 个百分点", $"{rate:0.##} pts") : "—", T($"已用 {q.Used:0.#}% · 剩余 {q.Left:0.#}%", $"{q.Used:0.#}% used · {q.Left:0.#}% left"), Warm));
@@ -105,7 +120,7 @@ public partial class Dashboard
         lower.Children.Add(Pad(BuildTrace(QuotaTrail(q)), 0, 9));
         if (archive.Failed)
             lower.Children.Add(AccountNote(T("本地快照文件暂时无法读写，仅显示当前可用记录。", "Local snapshots unavailable. Showing accessible records only."), Warm));
-        return Stack(main, Pad(PanelCard(lower, 16), 0, 16), Pad(SurgePanel(), 0, 16));
+        return Stack(WindowBalances(), Pad(main, 0, 16), Pad(PanelCard(lower, 16), 0, 16), Pad(SurgePanel(), 0, 16));
     }
     Border SpeedBox(string caption, string number, string label, string tone)
     {

@@ -6,17 +6,28 @@ Codex Usage Monitor 是独立的 Windows 工具。界面里的账号额度来自
 
 | 入口 | 数据源 | 持久化 |
 | --- | --- | --- |
-| 首次启动引导 | 检查可用的程序位置和目录设置，等待选择 | 可以创建助手自己的目录和保存语言偏好。启用前不启动 Codex 查询或扫描会话 |
+| 首次启动引导 | 检查程序候选、目录和旧档案是否存在，等待选择 | 可创建助手目录。启用前不启动 Codex 查询或扫描会话 |
 | 进入演示 / `--demo` | 内存模拟数据 | 仅当次设置。主动导出的文件由你保存 |
 | `--verify` / `--preview` | 合成测试、内置费率和模拟工作区 | 写到指定的测试输出位置，包含测试夹具或模拟截图、CSV、JSON |
-| 启用本机数据 | 本机日志、可选的本机标题、Codex 账号和额度接口 | 本地索引、统计、设置和手动导出 |
-| `--verify-live` | **真实**的本机记录和已登录账号 | 在指定位置写入真实汇总及 verify-index。仅供主动排错，自动测试不会调用 |
+| 仅查看本机历史 | 本机日志、可选的本机标题，不运行 Codex | 本地索引、统计、设置和手动导出 |
+| 连接并同步 | 在本机历史基础上运行指定的 Codex 查询账号和额度 | 另存账号映射和额度轨迹 |
+| `--verify-live` | 要求事先核准目录和 CLI，读取**真实**记录和已登录账号 | 在指定位置写入真实汇总及 verify-index。仅供主动排错，自动测试不会调用 |
+
+从正在同步的窗口打开演示会另开进程。原窗口仍可同步或显示提醒。录屏前请先从托盘退出真实窗口，再用 `--demo` 启动。
+
+### 授权与旧档案
+
+启动时确定 `CODEX_HOME`，未设置时使用 `%USERPROFILE%\.codex`。授权、标题开关、账号账本、索引、任务和月报按规范化绝对路径分开保存。换到未经确认的目录时，登录启动不会自动读取其中的会话。路径相同但目录内容被替换时，助手无法据此识别数据来源已变。
+
+旧版共享档案不含可靠的目录绑定。首次设置时，仅当所有旧资料都属于当前目录才勾选导入。助手校验后复制旧设置、账号、任务、额度轨迹和月报，保留原件并重建索引。旧的 CLI 授权、显示标题和联网汇率不会自动开启。导入无法验证或新档案非空时不合并。
+
+自动检测只提出候选。同步绑定的是你确认过的完整路径，程序失效时不自动改用另一个候选。助手未验证该路径下程序的数字签名或内容指纹，无法识别原地替换。请选择你信任且受保护的安装目录。
 
 ### 本机模式
 
 - 助手扫描 CODEX_HOME 下的 sessions 与 archived_sessions，支持 JSONL 和 Zstandard 压缩记录。读取日志时会经过原始文件字节，只提取统计需要的事件和元信息。本机缓存及导出无需保存聊天正文。
 - 解析程序会从会话元数据提取末级目录名用于分组。默认界面使用匿名项目编号。只有主动开启本机标题时，才用只读连接尝试从 state_*.sqlite 查询会话标题。标题仅留在进程内。请注意，同名项目目录可能合并。
-- 助手通过 Codex 的标准输入输出接口调用 account/read 和 account/rateLimits/read。查询可能由 Codex 联网。助手不自行读取登录令牌或修改登录状态，只观察 auth.json 的修改时间以便刷新。用户选择的 Codex 程序按当前 Windows 用户权限启动。
+- 连接后，助手以当前 Windows 用户权限运行已确认的 Codex，通过标准输入输出接口调用 `account/read` 和 `account/rateLimits/read`，查询可能联网。助手不自行读取登录令牌或修改登录状态，只观察 `auth.json` 的修改时间以便刷新。
 - 邮箱仅在内存中用于计算带随机盐的本机标识。盐和标识都在本机，属于化名数据，不能当作加密保护。相同邮箱的不同工作区可能被视为同一账号。不同账号命中相同额度周期时会提示冲突。
 - 无内置应用遥测或自动上传流程。用户触发的复制、导出、公开截图和分享由用户控制。其他设备的消耗、延迟写入和不受支持的日志结构都会影响统计。
 
@@ -28,15 +39,17 @@ Codex Usage Monitor 是独立的 Windows 工具。界面里的账号额度来自
 
 ### 保存位置和清理
 
-Windows 目录为 `%LOCALAPPDATA%\CodexUsageMonitor`，使用当前 Windows 用户的文件权限。文件未由助手单独加密。
+助手目录为 `%LOCALAPPDATA%\CodexUsageMonitor`。3.3 将各档案放在其下的 `profiles\<目录标识>`。标识由转为大写的规范化路径计算 SHA-256 得到。旧版原件仍在上层目录。文件使用当前 Windows 用户权限，未单独加密。
 
 | 内容 | 文件或目录 |
 | --- | --- |
-| 语言、外观、CLI 路径、任务名称与汇总、支出、提醒、汇率来源与缓存 | settings-v2.json |
+| 语言、外观、目录标识、CLI 路径、任务名称与汇总、支出、提醒、汇率来源与缓存 | settings-v2.json |
 | 账号标识、备注、周期归属 | accounts-v1.json |
 | 额度与重置卡快照 | quota-trail-v3.json |
-| 每日汇总与月报 | months-v1.json |
-| 请求统计、模型、时间、匿名编号等索引 | cache-v2 |
+| 每日汇总、月报时区与周期末次读数 | months-v1.json |
+| 请求统计、模型、时间、化名编号及额度读数等索引 | cache-v2 |
+
+账号编号只在同一代账本内有效。丢失或损坏账号账本后，旧任务、额度轨迹和提醒记录不能凭相同编号自动归给新账号。备份和恢复请以整个档案为单位。设置备份、隔离文件和月报迁移备份（如 `months-v1.json.v1.bak`）同样可能含隐私数据。
 
 历史统计以近 30 天为主，月报保留最多 24 个自然月的摘要。统计范围并非安全删除期限，旧索引、偏好、手动备注及导出可能保留更久。需清除时先关闭登录启动并从托盘退出助手，核对并按需备份上述目录，然后只移除助手自己的数据。不要删除 Codex 的 .codex 文件夹。另行清理自行保存的导出、测试结果、剪贴板记录。
 
@@ -48,12 +61,20 @@ CSV 和分享图仍可能暴露日期、时段、用量或费用。截图可能�
 
 Choose **Try demo** (进入演示) or start with `--demo` for a synthetic workspace. The sample source cannot access the local profile. Offline tests and previews write generated data to their selected output locations. The first-run screen can look for a CLI before you choose a mode.
 
-**Use local data** (启用本机数据) opts into reading local Codex sessions and invoking the selected Codex executable. Its account and rate-limit calls may use the network. The monitor checks the authentication file's modification time, processes the email in memory to compute a salted identifier and stores the salt locally. The local index stores request metadata. Conversation titles require an explicit opt-in and a compatible read-only SQLite database. Project grouping uses the final directory name. The app has no analytics uploader.
+Opening a demo from a connected window leaves the original process running. Exit the live instance from the tray before sharing your screen.
+
+**Local history only** reads session logs and saves an index without launching Codex. **Connect and sync** additionally launches the approved CLI to query the account and rate limits, which may use the network. Auto-detection suggests a path. Approval binds to that path and does not verify signatures or detect in-place replacements. Choose a trusted installation directory.
+
+Each normalized `CODEX_HOME` path has a separate profile. An unset variable selects `%USERPROFILE%\.codex`. Replacing data at the same path does not change the profile. Import older data only if all records belong to that directory. An import keeps the originals, rebuilds the index and requires fresh approval for the CLI, titles and online rates.
+
+The monitor checks the authentication file's modification time, processes the email in memory to compute a salted identifier and stores the salt locally. The local index stores request metadata. Project grouping uses the final directory name in memory. Conversation titles require an explicit opt-in and a compatible read-only SQLite database. The app has no analytics uploader.
 
 **Start at sign-in** is off by default. When enabled, the monitor registers its executable path and `--startup` under the current user's Windows Run key. Turn it off before uninstalling. Restoring defaults also attempts to remove this app's entry. Demo and preview runs leave the entry untouched.
 
 **Online exchange rates** are off by default. Selecting Online in local mode sends an HTTPS GET to the [ECB daily reference feed](https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml). The request contains no Codex identifiers, usage data or credentials. The endpoint can see normal connection metadata, including the source IP address. The app divides CNY per euro by USD per euro for the same date. It caches the result, checks once per local day and offers manual refresh. Select Rate card or Manual to stop checks. Demo, preview and offline tests use no live exchange-rate requests.
 
-Local files under `%LOCALAPPDATA%\CodexUsageMonitor` are not separately encrypted. They include settings, names you enter, CLI location, account mappings, usage, task totals, estimates and cached exchange-rate information. The 30-day usage view and up to 24 monthly summaries are display and aggregation windows. Older cache files can remain. Exit the app from the tray before removing its own local folder. Keep your Codex profile intact. Review exported files and clipboard history separately.
+Files under `%LOCALAPPDATA%\CodexUsageMonitor\profiles\<id>` have no separate encryption. They include settings, names you enter, CLI location, account mappings, usage, task totals, estimates and cached exchange-rate information. Account numbers are valid only within a ledger generation. Back up and restore the whole profile together.
+
+The 30-day usage view and up to 24 calendar months of summaries are reporting windows. Older cache files, backups, isolated records and original files in the parent directory can remain. Exit from the tray before removing the monitor’s own data. Keep your Codex folder intact. Review exported files and clipboard history separately.
 
 `--verify-live` explicitly reads real data. Do not share its results. Reports, exports and screenshots may disclose usage patterns even with account names omitted. Use synthetic examples for issues and contributions.

@@ -1,7 +1,6 @@
 #Requires -Version 7.0
 # Look for common accidental inclusions. Never echo a matched secret.
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/common.ps1"
 $root = Split-Path $PSScriptRoot -Parent
 if (Test-Path -LiteralPath (Join-Path $root '.git')) {
     $files = @(git -C $root -c core.quotepath=false ls-files --cached --others --exclude-standard)
@@ -50,4 +49,5 @@ foreach ($file in $files) {
     }
 }
 if ($problems.Count) { throw ($problems -join [Environment]::NewLine) }
+Assert-MonitorCompile -Files $files
 Write-Host "PASS: $($files.Count) source files, $links local document links. Review image contents separately."

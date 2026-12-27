@@ -26,7 +26,8 @@ internal sealed record SurgeMark(int Account, string Plan, long Reset, int Minut
     internal bool Matches(SurgeMark other) => Account == other.Account && Kind == other.Kind &&
         Plan == other.Plan && Minutes == other.Minutes && Math.Abs(Reset - other.Reset) <= 30;
     internal string Label => Kind switch { "burst" => T("额度骤降", "Quota drop"), "cache" => T("命中率下降", "Cache drop"), _ => T("提前耗尽", "Early limit") };
-    internal string Detail => Kind switch
+    internal string Detail => Kind == "cache" ? Description : MonitorRules.WindowLabel(Minutes) + " · " + Description;
+    string Description => Kind switch
     {
         "burst" => T($"近 10 分钟内已用额度增加 {Value:0.#} 个百分点", $"Quota use rose by {Value:0.#} points in 10 min."),
         "cache" => T($"缓存命中率从 {Before:0.#}% 降至 {Value:0.#}%", $"Cache hits fell from {Before:0.#}% to {Value:0.#}%."),
@@ -51,7 +52,9 @@ internal static class SurgeRules
             var row = rows[i];
             if (row.Time <= now - 2400 || row.Time < since)
                 break;
-            if (row.Time > now || row.Input <= 0 || row.Meter == null || !q.Same(row.Meter))
+            if (row.Time > now || row.Input <= 0 || row.Meter is not { } meter || !q.Same(meter) ||
+                meter.Stamp < since || meter.Stamp <= now - 2400 || meter.Stamp > now ||
+                (row.Time > now - 600) != (meter.Stamp > now - 600))
                 continue;
             if (row.Time > now - 600)
             {
@@ -73,7 +76,7 @@ internal static class SurgeRules
     }
 
     internal static List<SurgeMark> Evaluate(Preferences p, int id, Limit q, long now, long since,
-        IReadOnlyList<Limit> trail, IReadOnlyList<Entry> rows, long? seconds)
+        IReadOnlyList<Limit> trail, IReadOnlyList<Entry> rows, long? seconds = null)
     {
         var hits = new List<SurgeMark>(3);
         if (id <= 0 || q.Reset <= now || q.Stamp > now || q.Stamp < now - 180 || q.Stamp < since)
@@ -103,9 +106,16 @@ internal static class SurgeRules
             double drop = q.Used - start.Used;
             if (p.SurgeQuotaPoints > 0 && drop + 1e-9 >= p.SurgeQuotaPoints)
                 Add("burst", drop);
-            if (p.SurgeHours > 0 && seconds is > 0 && seconds <= p.SurgeHours * 3600L && seconds < q.Reset - now &&
-               q.Left > 0 && q.Stamp - start.Stamp >= 60)
-                Add("early", seconds.Value);
+            // A caller's estimate may be based on samples before a sign-in
+            // change. It can veto an alert but cannot establish a valid ETA.
+            long horizon = Math.Min(p.SurgeHours * 3600L, q.Reset - now - 1);
+            if (horizon > 0 && q.Left > 0 && q.Stamp - start.Stamp >= 60 &&
+                (seconds == null || seconds > 0 && seconds <= horizon))
+            {
+                var eta = PaceMath.Slope(trail as List<Limit> ?? trail.ToList(), q, now, 15, since).seconds;
+                if (eta is > 0 && eta <= horizon)
+                    Add("early", eta.Value);
+            }
         }
         return hits;
     }
@@ -116,7 +126,8 @@ public partial class Dashboard
     int surgeAccount;
     Limit? surgeWindow;
     long nextSurge, surgeFloor, lastSurgeCheck;
-    readonly HashSet<string> surgeEpisode = new();
+    readonly List<SurgeMark> surgeEpisode = new();
+    readonly List<Limit> secondaryReadings = new();
     void ResetSurges()
     {
         prefs.SurgeNotify = false;
@@ -131,39 +142,72 @@ public partial class Dashboard
         if (IsSample || closing)
             return;
         long now = Now;
-        if (!ready || offline || fetchFailed || accountOverlap || accountId <= 0 || Active() is not { } q || !SurgeRules.Enabled(prefs))
+        if (!ready || offline || fetchFailed || accountOverlap || accountId <= 0 || Active() is not { } q)
         {
             if (surgeWindow != null)
             {
                 surgeFloor = now;
+                samples.Clear();
+                secondaryReadings.Clear();
+                surgeWindow = null;
                 surgeEpisode.Clear();
                 nextSurge = 0;
             }
             return;
         }
         bool changed = surgeAccount != accountId || surgeWindow == null || !AccountLedger.Same(q, surgeWindow);
-        if (changed || now - lastSurgeCheck > 120)
+        if (changed || now - lastSurgeCheck > 120 || now < lastSurgeCheck)
         {
-            if (surgeWindow != null)
+            if (surgeWindow != null || surgeFloor != 0)
                 surgeFloor = now;
+            samples.Clear();
+            secondaryReadings.Clear();
             surgeEpisode.Clear();
             nextSurge = 0;
         }
         surgeWindow = q;
         surgeAccount = accountId;
         lastSurgeCheck = now;
-        if (now < nextSurge)
+        if (!SurgeRules.Enabled(prefs) || now < nextSurge)
             return;
         nextSurge = now + 15;
-        var trail = prefs.SurgeQuotaPoints > 0 || prefs.SurgeHours > 0 ? QuotaTrail(q) : new List<Limit>();
-        var seconds = prefs.SurgeHours > 0 ? CurrentPace().SecondsLeft : null;
-        var hits = SurgeRules.Evaluate(prefs, accountId, q, now, surgeFloor, trail, currentRows, seconds);
+        // Background checks need only the last 15 minutes of readings and
+        // 40 minutes of cache activity. Never build full-cycle yield samples here.
+        long since = Math.Max(surgeFloor, now - 900);
+        bool useQuota = prefs.SurgeQuotaPoints > 0 || prefs.SurgeHours > 0;
+        var rows = book.CollectRange(q, now, prefs.SurgeCachePoints > 0 ? Math.Max(surgeFloor, now - 2400) : since, now + 1);
+        var trail = new List<Limit>();
+        if (useQuota)
+        {
+            for (int i = archive.Reads.Count - 1; i >= 0; i--)
+            {
+                var read = archive.Reads[i];
+                if (read.Owner != accountId)
+                    continue;
+                if (read.Reading.Stamp < since)
+                    break;
+                trail.Add(read.Reading);
+            }
+            trail.Reverse();
+            trail.AddRange(rows.Where(r => r.Time >= since && r.Meter?.Stamp >= since)
+                .Select(r => r.Meter! with { Plan = q.Plan, Reset = q.Reset }));
+            trail = PaceMath.Curve(trail, q);
+        }
+        var hits = SurgeRules.Evaluate(prefs, accountId, q, now, surgeFloor, trail, rows);
+        secondaryReadings.RemoveAll(x => x.Stamp < since || x.Reset <= now);
+        if (useQuota)
+            foreach (var extra in ActiveLimits().Skip(1))
+            {
+                if (!secondaryReadings.Contains(extra))
+                    secondaryReadings.Add(extra);
+                hits.AddRange(SurgeRules.Evaluate(prefs, accountId, extra, now, surgeFloor,
+                    PaceMath.Curve(secondaryReadings, extra), Array.Empty<Entry>()));
+            }
         var history = prefs.SurgeLog ??= new();
         history.RemoveAll(x => !SurgeRules.IsRecent(x, now));
-        surgeEpisode.RemoveWhere(k => !hits.Any(h => h.Kind == k));
-        var fresh = hits.Where(h => !surgeEpisode.Contains(h.Kind) && !SurgeRules.Cooling(history, h)).ToList();
-        foreach (var h in hits)
-            surgeEpisode.Add(h.Kind);
+        var fresh = hits.Where(h => !surgeEpisode.Any(x => x.Matches(h)) && !SurgeRules.Cooling(history, h)).ToList();
+        surgeEpisode.Clear();
+        surgeEpisode.AddRange(hits);
         if (fresh.Count == 0)
             return;
         history.InsertRange(0, fresh);

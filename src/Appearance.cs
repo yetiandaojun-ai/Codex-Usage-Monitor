@@ -197,7 +197,7 @@ public partial class Dashboard
         noticeUntil = 0;
         if (rebuild)
             RefreshAppearance();
-        else if (!IsSample)
+        else if (!IsSample && ProfileApproved(prefs))
             prefs.Save();
     }
     void ResetAppearance()

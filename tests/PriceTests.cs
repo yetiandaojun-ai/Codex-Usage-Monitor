@@ -18,6 +18,7 @@ internal static class PriceTests
         // Always use the bundled card for published-rate tests, never a user's edited prices.
         var rates = Tariff.Load(location: path);
         Check(rates.UsingEmbedded && rates.Warning is null, "portable release");
+        LogEventTests.Run(rates);
         var shortRun = new Entry("price-test", 1800000000, "gpt-6.3-astra", "default", "medium",
             272000, 230000, 0, 900, 300, null, false);
         var longer = shortRun with
