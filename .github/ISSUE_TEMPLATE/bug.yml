@@ -1,0 +1,52 @@
+name: 缺陷报告 · Bug report
+description: 报告启动、计量、导出或界面异常。Report a reproducible issue.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请优先使用 `--demo` 中的模拟数据复现。安全问题请按 SECURITY.md 私下报告。
+        Try to reproduce with `--demo`. For security issues, follow SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: 版本与运行环境 · Version and environment
+      description: 助手版本、发行包类型和 Windows 版本。Include your build type and Windows version.
+      placeholder: 3.2.1 / portable / Windows 11 x64
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 复现环境 · Reproduction mode
+      options:
+        - 演示模式 · Demo
+        - 本机模式 · Local account
+        - 两种模式 · Both modes
+        - 启动阶段或不确定 · Startup or unknown
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 · Steps to reproduce
+      placeholder: |
+        1. 启动演示模式。
+        2. 打开「账号用量」。
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 预期与实际结果 · Expected and actual results
+      description: 计量问题请写明筛选范围、时区和是否跨重置周期。For usage discrepancies, include filters, time zone and reset boundaries.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私检查 · Privacy check
+      options:
+        - label: 我已移除凭据、邮箱、真实会话、路径与个人用量。I removed credentials, email addresses, private sessions, paths and personal usage data.
+          required: true

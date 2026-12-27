@@ -1,0 +1,23 @@
+name: 功能建议 · Feature request
+description: 描述你想解决的使用问题。Suggest an improvement.
+title: "[Feature] "
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: 使用场景 · Use case
+      description: 哪一步操作遇到了困难？What are you trying to do?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望行为 · Desired behavior
+      description: 希望怎样完成这项操作？How should the feature work?
+    validations:
+      required: true
+  - type: textarea
+    id: examples
+    attributes:
+      label: 示例 · Examples
+      description: 请使用模拟数据，勿附真实账号、凭据、会话日志或个人用量。Use fictional examples and omit account details, credentials, logs and personal usage data.
