@@ -14,7 +14,17 @@ internal sealed record ResetChange(int Owner, long Time, long Prior, long Next, 
 internal sealed class MeterArchive
 {
     public string Generation { get; init; } = "";
+    [JsonIgnore]
+    public bool Isolated
+    {
+        get; private set;
+    }
     [JsonRequired] public List<MeterRead> Reads { get; set; } = new();
+    [JsonIgnore]
+    public bool Loaded
+    {
+        get; private set;
+    }
     [JsonIgnore]
     public bool Failed
     {
@@ -38,9 +48,10 @@ internal sealed class MeterArchive
         var a = JsonSerializer.Deserialize<MeterArchive>(File.ReadAllText(path))!;
         if (a.Reads.Any(x => x.Owner <= 0 || x.Reading is not { Plan: not null, Stamp: > 0 and < 20000000000, Reset: > 0 and < 20000000000, Used: >= 0 and <= 100, Minutes: > 0 }))
             throw new InvalidDataException();
+        a.Loaded = true;
         return a;
     }
-    public static MeterArchive Open(string? path, string generation, bool trustedLegacy = false, Func<int, bool>? validOwner = null)
+    public static MeterArchive Open(string? path, string generation, bool trustedLegacy = false, Func<int, bool>? validOwner = null, Func<int, bool>? reserve = null)
     {
         if (string.IsNullOrWhiteSpace(generation))
             return new()
@@ -56,15 +67,23 @@ internal sealed class MeterArchive
         try
         {
             var a = Read(path);
-            if (a.Generation != generation)
+            bool same = a.Generation == generation;
+            if (same && reserve != null && !reserve(a.Reads.Select(r => r.Owner).DefaultIfEmpty().Max()))
+                return new()
+                {
+                    Failed = true
+                };
+            if (!same || validOwner != null && a.Reads.Any(x => !validOwner(x.Owner)))
             {
                 var next = new MeterArchive { Generation = generation, path = path };
-                if (trustedLegacy && a.Generation == "" && validOwner != null)
+                if ((same || trustedLegacy && a.Generation == "") && validOwner != null)
                     next.Reads.AddRange(a.Reads.Where(x => validOwner(x.Owner)));
+                next.Isolated = next.Reads.Count != a.Reads.Count;
                 // Replace atomically and retain the original bytes for recovery.
                 string temp = path + "." + Guid.NewGuid().ToString("N") + ".new";
                 File.WriteAllText(temp, JsonSerializer.Serialize(next));
                 File.Replace(temp, path, path + ".isolated-" + Guid.NewGuid().ToString("N") + ".bak");
+                next.Loaded = true;
                 return next;
             }
             a.path = path;
@@ -90,6 +109,7 @@ internal sealed class MeterArchive
         {
             File.WriteAllText(path + ".new", JsonSerializer.Serialize(this));
             File.Move(path + ".new", path, true);
+            Loaded = true;
             Failed = false;
         }
         catch { Failed = true; }
@@ -226,20 +246,18 @@ internal static class PaceMath
 public partial class Dashboard
 {
     MeterArchive archive;
-    List<Entry>? reportRows;
-    long reportMinute, reportRevision;
-    List<Entry> ReportRows()
+    sealed record ReportSource(Journal Book, long Revision, long Minute, List<Entry> Rows);
+    ReportSource? reportSource;
+    ReportSource ReportSnapshot(long now)
     {
-        var now = Now;
-        if (reportRows == null || reportMinute != now / 60 || reportRevision != book.Revision)
+        if (reportSource == null || reportSource.Book != book || reportSource.Minute != now / 60 || reportSource.Revision != book.Revision)
         {
             var snapshot = book.Capture(now);
-            reportRows = snapshot.Rows;
-            reportRevision = snapshot.Revision;
-            reportMinute = now / 60;
+            reportSource = new(book, snapshot.Revision, now / 60, snapshot.Rows);
         }
-        return reportRows;
+        return reportSource;
     }
+    List<Entry> ReportRows() => ReportSnapshot(Now).Rows;
     readonly Dictionary<(string, int, long), (Limit source, List<Limit> curve, YieldSample whole, YieldSample recent)> samples = new();
     void DataChanged()
     {
@@ -252,7 +270,7 @@ public partial class Dashboard
             DataChanged();
         if (!ready || closing)
             return;
-        windows = book.Windows(Now, Active());
+        windows = book.Windows(Now, AwaitingPrimary ? null : Active());
         SyncJobs();
         SyncMonths();
         CheckSurges();

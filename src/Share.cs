@@ -45,7 +45,7 @@ public partial class Dashboard
             "Codex  ·  " + (viewing?.Title ?? T("用量统计", "Usage"));
         string stamp = page == 5 ?
           (daySelected?.ToString("yyyy-MM-dd", US) ?? DateTime.Today.AddDays(1 - days).ToString("yyyy-MM-dd", US) + T(" 至 ", " to ") + DateTime.Today.ToString("MM-dd", US)) :
-          ((AccountCalendar ? from : Math.Max(viewing?.Start ?? from, from)).Local().ToString("yyyy/MM/dd HH:mm", US) + "  —  " + (to - 1).Local().ToString("MM/dd HH:mm", US));
+          (DisplayedStart.Local().ToString("yyyy/MM/dd HH:mm", US) + "  —  " + (to - 1).Local().ToString("MM/dd HH:mm", US));
         stamp += ScopeNote;
         string right = page == 5 || viewing == null || AccountCalendar ? T("本机使用统计", "Local activity") :
             T((picked == null ? "当前" : "末次记录") + viewing.Period + "已用 " + viewing.Used.ToString("0.#") + "%",

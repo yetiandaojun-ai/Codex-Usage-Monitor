@@ -104,7 +104,7 @@ public partial class Dashboard
     const int Measuring = 4;
     TextBlock? meterLabel, measureDuration;
     Measurement? CurrentMeasurement => prefs.Spot is { } m && m.OwnedBy(accountId, Active(), accountOverlap)
-        && !JobConflict(m) ? m : null;
+        && !JobWindowConflict(m, Now) ? m : null;
     bool MeasuringHere => period == Measuring && picked == null;
     string MeasurementText
     {
@@ -116,8 +116,7 @@ public partial class Dashboard
             return m.Running ? T("计量中 ", "Live ") + m.Elapsed(Now) : T("查看上次计量", "Last task");
         }
     }
-    bool JobConflict(Measurement m) => JobConflict(m, Now);
-    bool JobConflict(Measurement m, long now)
+    bool JobWindowConflict(Measurement m, long now)
     {
         if (m.Account <= 0 || string.IsNullOrWhiteSpace(accounts.Find(m.Account)?.Identity) ||
             string.IsNullOrWhiteSpace(m.Plan) || m.Minutes <= 0 || m.Start < m.Window.Start - 30 ||
@@ -127,11 +126,29 @@ public partial class Dashboard
         return links.Any(l => l.Owner != m.Account) || !links.Any(l => l.Automatic &&
             l.Snapshot.Stamp >= now - Journal.HistorySeconds && l.Snapshot.Stamp <= now);
     }
+    // A timer's own window can be valid even when a merged row belongs to
+    // another account. Never turn failed verification into a completed zero.
+    bool TryJobEntries(Measurement m, long now, out List<Entry> rows)
+    {
+        if (book != null && accounts.IsAvailable && !accounts.SaveFailed && !JobWindowConflict(m, now))
+        {
+            long revision = book.Revision;
+            var candidates = book.CollectRange(m.Window, now, m.Start, m.Until(now));
+            if (candidates.All(row => VerifiedRowOwner(row, m.Account)) && revision == book.Revision)
+            {
+                rows = candidates;
+                return true;
+            }
+        }
+        rows = new();
+        return false;
+    }
+    bool JobConflict(Measurement m) => JobConflict(m, Now);
+    bool JobConflict(Measurement m, long now) => !TryJobEntries(m, now, out _);
     List<Entry> JobEntries(Measurement m, long now)
     {
-        if (JobConflict(m, now))
-            return new();
-        return book.CollectRange(m.Window, now, m.Start, m.Until(now));
+        TryJobEntries(m, now, out var rows);
+        return rows;
     }
     Tariff? jobTariff;
     string jobPriceKey = "";
@@ -148,27 +165,63 @@ public partial class Dashboard
         }
         return jobPriceKey;
     }
-    bool JobPending(Measurement m, long now) => !ready || fetchFailed || book.Faults != 0 ||
-        m.End > now + 1 || !IsSample && m.End > book.ScannedAt || JobConflict(m, now) ||
+    bool JobScanPending(Measurement m, long now) => !ready || fetchFailed || book.Faults != 0 ||
+        m.End > now + 1 || !IsSample && m.End > book.ScannedAt ||
         book.CountUnknown(m.Start, m.Until(now)) > 0;
+    bool JobPending(Measurement m, long now) => JobScanPending(m, now) || JobConflict(m, now);
     long awaitJobScan = long.MaxValue;
     JobResult JobSnapshot(Measurement m, string reason, long now)
     {
         long revision = book.Revision;
-        var data = Totals.Sum(JobEntries(m, now), tariff, now, 0);
+        bool verified = TryJobEntries(m, now, out var rows);
+        var data = Totals.Sum(rows, tariff, now, 0);
         if (!IsSample && m.End > book.ScannedAt)
             awaitJobScan = Math.Min(awaitJobScan, m.End);
-        return new(m, JobNumbers.From(data), reason, JobPending(m, now) || revision != book.Revision, JobPriceKey());
+        return new(m, JobNumbers.From(data), reason, !verified || JobScanPending(m, now) || revision != book.Revision, JobPriceKey());
     }
-    readonly record struct JobVersion(Journal Book, long Rows, long Owners, string Prices, bool Failed);
-    JobVersion CurrentJobVersion => new(book, book.Revision, accounts.Revision, JobPriceKey(), fetchFailed);
+    readonly record struct JobVersion(Journal Book, long Rows, AccountLedger Ledger, long Owners, string Prices, bool Failed);
+    JobVersion CurrentJobVersion => new(book, book.Revision, accounts, accounts.Revision, JobPriceKey(), fetchFailed || accounts.SaveFailed);
     JobVersion jobVersion;
     readonly HashSet<string> verifiedJobs = new(StringComparer.Ordinal);
     int jobCursor, jobRemaining;
-    bool JobBlocked(JobResult job) => job.Incomplete || !ready || jobVersion != CurrentJobVersion ||
-        !verifiedJobs.Contains(job.Meter.Id) || JobConflict(job.Meter);
-    bool JobExportReady => page >= 3 || !MeasuringHere || CurrentMeasurement is { } m && !JobPending(m, Now) &&
-        (m.Running || prefs.Jobs.Any(j => j.Meter == m && !JobBlocked(j)));
+    bool JobBlocked(JobResult job) => job.Incomplete || !ready || !accounts.IsAvailable || accounts.SaveFailed ||
+        jobVersion != CurrentJobVersion || !verifiedJobs.Contains(job.Meter.Id) || JobWindowConflict(job.Meter, Now);
+    // Check full task membership and charges before allowing a filtered export.
+    bool MatchJobRows(JobResult job, List<Entry> shown, out List<Entry> verified)
+    {
+        long now = Now;
+        if (!JobBlocked(job) && !JobScanPending(job.Meter, now) &&
+            TryJobEntries(job.Meter, now, out var fresh) && shown.SequenceEqual(fresh) &&
+            JobNumbers.From(Totals.Sum(fresh, tariff, now, 0)) == job.Values && jobVersion == CurrentJobVersion)
+        {
+            verified = fresh;
+            return true;
+        }
+        verified = new();
+        return false;
+    }
+    bool JobConnectionReady => !closing && ready && !reading && !getting && !offline && !accountOverlap && accountId > 0 &&
+        live != null && live.Reset > Now && !loginUnverified && loginChanged == 0 && source.LoginVersion() == loginVersion;
+    bool JobExportReady
+    {
+        get
+        {
+            if (page >= 3 || !MeasuringHere)
+                return true;
+            if (CurrentMeasurement is not { } m)
+                return false;
+            if (m.Running)
+                return !JobPending(m, Now);
+            if (!JobConnectionReady || prefs.Jobs.FirstOrDefault(j => j.Meter == m) is not { } job ||
+                !MatchJobRows(job, usage, out var rows))
+                return false;
+            if (page != 1)
+                return rows.SequenceEqual(exportList);
+            // Sessions may narrow the task by zoom, project, role or search.
+            var remaining = rows.ToHashSet();
+            return exportList.All(remaining.Remove);
+        }
+    }
     bool EndJob(Measurement m, long now, string reason)
     {
         m = m.Finish(now);
@@ -221,8 +274,8 @@ public partial class Dashboard
             {
                 var current = Active();
                 bool switching = current != null && !fallback && accountId > 0 && m.Account != 0 && accountId != m.Account;
-                bool rollover = current != null && !fallback && !m.Matches(current);
-                if (now >= m.Reset || switching || rollover || JobConflict(m))
+                bool rollover = current != null && !AwaitingPrimary && !fallback && !m.Matches(current);
+                if (now >= m.Reset || switching || rollover || JobWindowConflict(m, now))
                 {
                     changed |= EndJob(m, now, now >= m.Reset ? "周期结束" : switching ? "账号切换" : rollover ? "周期切换" : "归属冲突");
                     if (period == Measuring)
@@ -310,7 +363,7 @@ public partial class Dashboard
         ResetSearch();
         Go(0);
     }
-    bool CanTrack(Limit? q) => q != null && accountId > 0 && !accountOverlap && !offline && !fallback &&
+    bool CanTrack(Limit? q) => !AwaitingPrimary && q != null && accountId > 0 && !accountOverlap && !offline && !fallback &&
         q.Reset > Now + 1 && !JobConflict(new Measurement(Now + 1, 0, q.Plan, q.Reset, q.Minutes, accountId));
     void StopMeasurement()
     {
@@ -328,7 +381,7 @@ public partial class Dashboard
     {
         var m = CurrentMeasurement;
         var text = m == null ? T("原计量周期已变更", "Cycle changed") : (m.Running ? T("计量中", "Running") :
-            JobExportReady ? T("已停止", "Stopped") : T("待核验", "Pending")) + "  ·  " + m.Elapsed(Now);
+            prefs.Jobs.Any(j => j.Meter == m && !JobBlocked(j)) ? T("已停止", "Stopped") : T("待核验", "Pending")) + "  ·  " + m.Elapsed(Now);
         string span = m == null ? T("原任务请在计量历史中查看", "See task history") : JobSpan(m);
         measureDuration = Txt(text, 13, Purple, true);
         var lines = Tip(Stack(measureDuration, Txt(string.IsNullOrWhiteSpace(m?.Label) ? span : m.Label, 11.5, Sub)),

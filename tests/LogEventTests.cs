@@ -61,11 +61,71 @@ internal static class LogEventTests
         using var input = new MemoryStream(Encoding.UTF8.GetBytes(lines));
         segment.Append(input, "sample", Now - 3600, new byte[71], new byte[4096]);
     }
-    internal static void Run(Tariff rates)
+    internal static void Run(Tariff rates, string dir)
     {
         PendingBatches();
+        FaultExpiry(dir);
+        LargeEvents();
         Pricing(rates);
         Windows();
+    }
+    static void FaultExpiry(string dir)
+    {
+        var stale = Line("event_msg", new
+        {
+        }, -90 * 86400, false);
+        var damaged = Line("event_msg", new
+        {
+            padding = new string('x', 530000),
+            value = false
+        }, -90 * 86400, false)
+            .Replace("false", "xxx");
+        var valid = Record("B", -1) + Meter(0, new
+        {
+            primary = Window(Reset, 10080, 10)
+        });
+        foreach (var marker in new[] { stale, damaged })
+        {
+            var seg = new Segment();
+            Append(seg, Record("A", -2) + marker + valid);
+            Check(seg.Invalid == 0 && seg.FirstFault == null && seg.Rows.Count == 2 &&
+                seg.Rows[0].Meter == null && seg.Rows[1].Meter != null, "expired damage closes the batch without a coverage fault");
+        }
+        var undated = new Segment();
+        Append(undated, "{\"type\":\"event_msg\",\"payload\":{\"timestamp\":\"2025-01-01T00:00:00Z\"}}\n");
+        Check(undated.Invalid == 1 && undated.FirstFault == null, "a nested timestamp cannot date an unknown event");
+
+        const int edge = -(int)Journal.HistorySeconds;
+        var body = stale + Record("bad", edge + 4).Replace("\"total_tokens\":100000", "\"total_tokens\":1") +
+            Line("event_msg", new
+            {
+            }, edge) + valid;
+        foreach (bool packed in new[] { false, true })
+        {
+            string root = Path.Combine(dir, "expiry-" + Guid.NewGuid().ToString("N"));
+            string folder = Directory.CreateDirectory(Path.Combine(root, packed ? "archived_sessions" : "sessions")).FullName;
+            string cache = Path.Combine(root, "cache");
+            if (packed)
+            {
+                using var stream = File.Create(Path.Combine(folder, "log.jsonl.zst"));
+                using var zip = new ZstdSharp.CompressionStream(stream);
+                zip.Write(Encoding.UTF8.GetBytes(body));
+            }
+            else
+                File.WriteAllText(Path.Combine(folder, "log.jsonl"), body);
+            using (var first = new Journal(root, cache))
+            {
+                first.Scan(Now);
+                Check(first.Faults == 2, "the oldest included second is still covered");
+            }
+            using var warm = new Journal(root, cache);
+            warm.ScanUpdates(Now);
+            Check(warm.Faults == 2 && warm.ScanUpdates(Now + 1) && warm.Faults == 1 &&
+                warm.ScanUpdates(Now + 5) && warm.Faults == 0 && warm.Capture(Now + 5).Rows.Count == 1,
+                "dated faults expire in timestamp order after restart without a log append");
+            warm.Scan(Now + 5);
+            Check(warm.Faults == 0, "a deep replay agrees with incremental expiry");
+        }
     }
     static void PendingBatches()
     {
@@ -95,6 +155,10 @@ internal static class LogEventTests
             Meter(-89, new { primary = Window(Now - 89, 10080, 5) }),
             Meter(-89, new { limit_id = "other", primary = Window(Reset, 10080, 20) }),
             Line("event_msg", new { type = "token_count" }, -89, false)[..^3] + "\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"rate_limits\":xxx,\"type\":\"token_count\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"rate_limits\":{},\"type\":false}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"rate_limits\":{},\"type\":\"\\u0020\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"x\":" + new string('[', 68) + new string(']', 68) + ",\"type\":\"token_count\"}}\n",
             Line("event_msg", new { type = "token_count" }).Replace("\"timestamp\"", "\"missing\"")
         })
         {
@@ -116,6 +180,96 @@ internal static class LogEventTests
             Append(warm, second);
             Verify(warm);
         }
+    }
+    static void LargeEvents()
+    {
+        const int cap = 512 * 1024;
+        var text = string.Concat(Enumerable.Repeat("对话 \"token_count\" \\ ", 28000));
+        var first = Record("A", -20);
+        var last = Record("B", -4) + Meter(-3, new
+        {
+            plan_type = "plus",
+            primary = Window(Reset, 10080, 9)
+        });
+        var meter = Meter(-18, new
+        {
+            plan_type = "pro",
+            primary = Window(Reset, 10080, 5)
+        })
+            .Replace(Padding, new string('x', cap + 1));
+        var unknown = Line("event_msg", new
+        {
+            text,
+            type = "token_count",
+            rate_limits = (object?)null
+        });
+        var broken = unknown.Replace("\"rate_limits\":null", "\"rate_limits\":xxx");
+        var chat = Line("event_msg", new
+        {
+            text,
+            type = "agent_message"
+        });
+        var array = Line("response_item", new
+        {
+            parts = Enumerable.Repeat(new
+            {
+                type = "token_count"
+            }, 25000)
+        });
+        foreach (var boundary in new[] { meter, unknown, broken, chat, array })
+        {
+            var s = new Segment();
+            Append(s, first + boundary + last);
+            string? plan = boundary == meter ? "pro" : boundary == chat || boundary == array ? "plus" : null;
+            Check(s.Rows.Count == 2 && s.Rows[0].Meter?.Plan == plan && s.Rows[1].Meter?.Plan == "plus" &&
+                s.Invalid == (boundary == broken ? 1 : 0), "only a valid meter can assign pending requests across long records");
+        }
+        var verbose = Line("token_usage_record", new
+        {
+            text,
+            model = Model,
+            usage = Usage
+        });
+        var fromChunks = new Segment();
+        Append(fromChunks, verbose);
+        var direct = new Segment();
+        direct.ReadLine(Encoding.UTF8.GetBytes(verbose.TrimEnd()), "sample", 0, Now - 3600);
+        var edited = new Segment();
+        Append(edited, verbose.Replace("token_count", "token_other"));
+        Check(fromChunks.Rows.Single().Id == direct.Rows.Single().Id && direct.Rows[0].Id != edited.Rows.Single().Id,
+            "anonymous IDs include omitted content and are independent of chunk boundaries");
+
+        var raw = Encoding.UTF8.GetBytes(first + meter + last);
+        var cut = Encoding.UTF8.GetByteCount(first + meter) - 80;
+        using var file = new MemoryStream();
+        var segment = new Segment();
+        var chunk = new byte[12289];
+        var line = new byte[cap];
+        void Extend(int count)
+        {
+            int written = (int)file.Length;
+            file.Position = written;
+            file.Write(raw, written, count - written);
+            file.Position = segment.ResumeOffset;
+            segment.Append(file, "stream", Now - 3600, chunk, line);
+        }
+        Extend(cut);
+        Check(segment.ResumeOffset == cut && segment.Pending == 0, "unfinished large record has no effect");
+        segment = JsonSerializer.Deserialize<Segment>(JsonSerializer.Serialize(segment))!;
+        Extend(cut + 5);
+        Check(segment.Observed == cut + 5 && segment.Pending == 0, "warm append polls the new bytes");
+        Extend(raw.Length);
+        Check(segment.Offset == raw.Length && segment.Invalid == 0 && segment.Rows.Count == 2 &&
+            segment.Rows[0].Meter?.Plan == "pro" && segment.Rows[1].Meter?.Plan == "plus", "replay completed record once");
+
+        using var archive = new MemoryStream(Encoding.UTF8.GetBytes(first + meter.TrimEnd()));
+        var packed = new Segment();
+        packed.Append(archive, "archive", Now - 3600, chunk, line, sealedInput: true);
+        Check(packed.Rows.Single().Meter?.Plan == "pro" && packed.Offset == archive.Length, "sealed large record without newline");
+
+        var meta = new Segment();
+        meta.Metadata("{\"type\":\"session_meta\",\"payload\":{\"id\":\"key\",\"cwd\":\"bad\\uD800\"}}"u8);
+        Check(meta.SessionKey == Json.Hash("key") && meta.Project == "", "bad display label does not discard session identity");
     }
     static void Pricing(Tariff rates)
     {
@@ -187,7 +341,8 @@ internal static class LogEventTests
             "omitted, unknown and inherited tiers remain distinct");
         var badCounters = new Segment();
         Append(badCounters, Record("bad").Replace("\"total_tokens\":100000", "\"total_tokens\":1"));
-        Check(badCounters.Rows.Count == 0 && badCounters.Invalid == 1, "reordered events still validate counters");
+        Check(badCounters.Rows.Count == 0 && badCounters.Invalid == 1 && badCounters.PricingWarnings == 0,
+            "invalid counters remain coverage faults");
 
         foreach (var bad in new object[] { new { name = "fast" }, 2, false, "  " })
         {
@@ -203,7 +358,8 @@ internal static class LogEventTests
                 var s = new Segment();
                 Append(s, lines);
                 var totals = Totals.Sum(s.Rows, rates, Now, 0);
-                Check(s.Invalid == 1 && totals.Calls == 1 && totals.All == 100000 && totals.Unpriced == 1 && totals.Cash == 0,
+                Check(s.Invalid == 1 && s.PricingWarnings == 1 && totals.Calls == 1 && totals.All == 100000 &&
+                    totals.Unpriced == 1 && totals.Cash == 0,
                     "malformed pricing overrides retain tokens without inheriting a price");
             }
         }
@@ -234,6 +390,14 @@ internal static class LogEventTests
             var s = new Segment();
             Append(s, Record("one") + Meter(0, limits));
             Check(s.Readings.Single().Minutes == 10080 && s.Rows.Single().Meter == s.Last, "one log observation per event");
+            var pair = s.Companions.Single();
+            Check(pair.Primary == s.Last && pair.Secondary is { Minutes: 300, Used: 100, Stamp: Now },
+                "both wire orders associate the exhausted short window with the accounting window");
+            var fork = s.Fork();
+            Append(fork, Meter(1, limits));
+            var warm = JsonSerializer.Deserialize<Segment>(JsonSerializer.Serialize(fork))!;
+            Check(s.Companions.Count == 1 && warm.Companions.Count == 2 && warm.Companions[0] == pair &&
+                warm.Rows.Single().Meter == pair.Primary, "companions survive fork and cache without duplicating usage");
         }
         var live = JsonSerializer.SerializeToElement(new
         {

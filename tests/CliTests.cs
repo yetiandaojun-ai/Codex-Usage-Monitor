@@ -100,8 +100,13 @@ internal static class CliTests
         var legacy = Path.Combine(root, "settings-v2.json");
         old.Jobs.Add(new(new(100, 200, "pro", 300, 60, 1, "fixture", "test"),
             new(1, 10, 2, 1, 0, 1), "test"));
-        var original = JsonSerializer.Serialize(old);
+        // 3.2.1 wrote an unversioned file without any profile binding fields.
+        var preProfile = JsonSerializer.SerializeToNode(old)!.AsObject();
+        foreach (string field in new[] { "Schema", "ProfileId", "HistoryOnly", "LegacyImported", "LedgerGeneration" })
+            preProfile.Remove(field);
+        var original = preProfile.ToJsonString();
         File.WriteAllText(legacy, original);
+        Check(Preferences.Read(legacy).SaveBlocked, "unversioned settings require the explicit legacy import");
         var target = Paths.ProfileFolder(root, a);
         var months = Path.Combine(root, "months-v1.json");
         File.WriteAllText(months, "{");
@@ -113,13 +118,16 @@ internal static class CliTests
         ledger.People.Add(new(1, "fixture-id", "fixture"));
         File.WriteAllText(Path.Combine(root, "accounts-v1.json"), JsonSerializer.Serialize(ledger));
         File.WriteAllText(Path.Combine(root, "quota-trail-v3.json"), """{"Reads":[]}""");
-        File.WriteAllText(legacy, """{"LocalAccess":true,"Schema":2147483647}""");
+        File.WriteAllText(legacy, """{"LocalAccess":true}""");
+        Check(!Paths.TryImportLegacy(root, a, "", "en-US") && !Directory.Exists(target), "reject incomplete legacy settings");
+        preProfile["Schema"] = int.MaxValue;
+        File.WriteAllText(legacy, preProfile.ToJsonString());
         Check(!Paths.TryImportLegacy(root, a, "", "en-US") && !Directory.Exists(target), "reject newer settings schema");
         File.WriteAllText(legacy, original);
         Directory.CreateDirectory(target);
         Check(Paths.TryImportLegacy(root, a, "", "en-US"), "valid confirmed legacy import");
-        var prefs = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(Path.Combine(target, "settings-v2.json")))!;
-        Check(prefs.ApprovedFor(a) && !prefs.ApprovedFor(b) && prefs.LegacyImported && prefs.HistoryOnly &&
+        var prefs = Preferences.Read(Path.Combine(target, "settings-v2.json"));
+        Check(!prefs.SaveBlocked && prefs.ApprovedFor(a) && !prefs.ApprovedFor(b) && prefs.LegacyImported && prefs.HistoryOnly &&
             !prefs.ShowTitles && prefs.FxSource != FxRates.Online && prefs.CodexExecutable == "" &&
             prefs.DailyBudget == 0 && prefs.LowLimit == 0 && !prefs.SurgeNotify && prefs.Jobs.Count == 1 &&
             File.Exists(Path.Combine(target, "accounts-v1.json")) && File.Exists(Path.Combine(target, "quota-trail-v3.json")) &&

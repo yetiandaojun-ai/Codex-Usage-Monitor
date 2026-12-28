@@ -84,11 +84,60 @@ sealed partial class Preferences
     public static string FileName => Path.Combine(Paths.Local, "settings-v2.json");
     public static Preferences Read() => Read(FileName);
     static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
-    static Preferences Decode(byte[] bytes)
+    // Reject overflow before property setters (notably FloatScale and FloatOpacity)
+    // can clamp it. This applies to nested settings such as SurgeLog as well.
+    sealed class FiniteDoubleConverter : JsonConverter<double>
     {
-        var text = System.Text.Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
-        var p = JsonSerializer.Deserialize<Preferences>(text) ?? throw new InvalidDataException("Settings");
-        if (p.Schema < 1 || p.Schema > CurrentSchema || p.Jobs == null || p.MonthlySpend == null ||
+        public override double Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+        {
+            if (reader.TokenType != JsonTokenType.Number || !reader.TryGetDouble(out var value) || !double.IsFinite(value))
+                throw new JsonException("Expected a finite settings value.");
+            return value;
+        }
+        public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options)
+        {
+            if (!double.IsFinite(value))
+                throw new JsonException("Cannot save a non-finite settings value.");
+            writer.WriteNumberValue(value);
+        }
+    }
+    static readonly JsonSerializerOptions SettingsJson = new() { Converters = { new FiniteDoubleConverter() } };
+
+    static void CheckStructure(JsonElement root, bool importing)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Expected a settings object.");
+        var fields = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var property in root.EnumerateObject())
+            if (!fields.Add(property.Name))
+                throw new InvalidDataException("Duplicate settings field.");
+
+        // Initializers are for new profiles. Missing history must not become an empty list.
+        if (!fields.Contains(nameof(LocalAccess)) || !fields.Contains(nameof(Jobs)) || !fields.Contains(nameof(MonthlySpend)))
+            throw new InvalidDataException("Incomplete settings.");
+        if (!root.TryGetProperty(nameof(Schema), out var version))
+        {
+            // Only the explicit, staged 3.2.1 import can accept a pre-profile file.
+            if (!importing || fields.Contains(nameof(ProfileId)) || fields.Contains(nameof(LedgerGeneration)) ||
+                fields.Contains(nameof(HistoryOnly)) || fields.Contains(nameof(LegacyImported)))
+                throw new InvalidDataException("Missing settings schema.");
+            return;
+        }
+        if (version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out int schema) || schema is < 1 or > CurrentSchema)
+            throw new InvalidDataException("Unsupported settings schema.");
+        if (schema >= 2 && (!fields.Contains(nameof(ProfileId)) || !fields.Contains(nameof(LedgerGeneration)) ||
+            !fields.Contains(nameof(HistoryOnly)) || !fields.Contains(nameof(LegacyImported)) || !fields.Contains(nameof(CodexExecutable)) ||
+            !fields.Contains(nameof(Spot)) || !fields.Contains(nameof(Alerts)) || !fields.Contains(nameof(SurgeLog))))
+            throw new InvalidDataException("Incomplete profile settings.");
+    }
+    static Preferences Decode(byte[] bytes, bool importing = false)
+    {
+        var bom = System.Text.Encoding.UTF8.Preamble;
+        using var json = JsonDocument.Parse(bytes.AsMemory(bytes.AsSpan().StartsWith(bom) ? bom.Length : 0));
+        CheckStructure(json.RootElement, importing);
+        var p = json.Deserialize<Preferences>(SettingsJson) ?? throw new InvalidDataException("Settings");
+        if (p.ProfileId == null || p.LedgerGeneration == null || p.CodexExecutable == null || p.Alerts == null || p.SurgeLog == null ||
+            p.Jobs == null || p.MonthlySpend == null ||
             p.Jobs.Any(j => j?.Meter == null || j.Values == null || j.Meter.Plan == null || j.Meter.Start <= 0 || j.Meter.Reset > 20_000_000_000 ||
                 j.Meter.End < j.Meter.Start || j.Meter.End > j.Meter.Reset || string.IsNullOrWhiteSpace(j.Meter.Id)))
             throw new InvalidDataException("Incompatible settings format");
@@ -97,9 +146,7 @@ sealed partial class Preferences
         p.SyncSeconds = Math.Clamp(p.SyncSeconds, 60, 900);
         if (p.Exchange is < 0 or > 1000)
             p.Exchange = 0;
-        p.Alerts ??= new();
         p.Alerts.RemoveAll(m => m == null || m.Reset <= 0 || m.Reset > 20_000_000_000);
-        p.SurgeLog ??= new();
         p.SurgeLog.RemoveAll(m => m == null);
         if (p.DailyBudget < 0 || p.DailyBudget > 1000000)
             p.DailyBudget = 0;
@@ -108,12 +155,16 @@ sealed partial class Preferences
         p.NormalizeAppearance();
         return p;
     }
-    internal static Preferences Read(string path)
+    internal static Preferences Read(string path) => Read(path, false);
+    internal static Preferences ReadLegacy(string path) => Read(path, true);
+    static Preferences Read(string path, bool importing)
     {
         try
         {
             var bytes = File.ReadAllBytes(path);
-            var prefs = Decode(bytes);
+            var prefs = Decode(bytes, importing);
+            if (importing)
+                return prefs;
             prefs.target = path;
             prefs.signature = Digest(bytes);
             return prefs;
@@ -121,9 +172,10 @@ sealed partial class Preferences
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             // A missing primary with an existing backup is a recovery case.
-            return new Preferences { target = path, SaveBlocked = File.Exists(path + ".bak") && !path.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) };
+            return new Preferences { target = path, SaveBlocked = importing || File.Exists(path + ".bak") && !path.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) };
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or InvalidDataException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or
+            InvalidDataException or ArgumentException or InvalidOperationException)
         {
             return new Preferences { target = path, SaveBlocked = true };
         }
@@ -141,7 +193,11 @@ sealed partial class Preferences
                 return false;
             return WriteAtomically(target, previous, target + ".unreadable-" + Guid.NewGuid().ToString("N") + ".bak");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or NotSupportedException) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or
+            InvalidDataException or ArgumentException or InvalidOperationException)
+        {
+            return false;
+        }
     }
     static bool WriteAtomically(string path, byte[] bytes, string backup)
     {
@@ -175,10 +231,19 @@ sealed partial class Preferences
     {
         if (SaveBlocked)
             return false;
-        bool fresh = LedgerGeneration != ledger.Generation || !ledger.IsAvailable;
-        if (!fresh)
-            return true;
-        bool trusted = trustedImport && string.IsNullOrEmpty(LedgerGeneration) && ledger.IsAvailable;
+        if (!ledger.IsAvailable)
+            return false;
+        bool same = LedgerGeneration == ledger.Generation;
+        bool trusted = same || trustedImport && string.IsNullOrEmpty(LedgerGeneration);
+        if (same)
+        {
+            // Previous releases could leave a valid record for a numeric ID
+            // that was never committed to this generation's account ledger.
+            int highest = Jobs.Select(j => j.Meter.Account).Concat(Alerts.Select(a => a.Account))
+                .Concat(SurgeLog.Select(m => m.Account)).Append(Spot?.Account ?? 0).Max();
+            if (!ledger.ReserveThrough(highest))
+                return false;
+        }
         bool Orphan(int owner) => !trusted || owner <= 0 || ledger.Find(owner) == null;
         var any = Jobs.Any(j => Orphan(j.Meter.Account)) || Spot != null && Orphan(Spot.Account) ||
             Alerts.Any(a => Orphan(a.Account)) || SurgeLog.Any(m => Orphan(m.Account));
@@ -220,12 +285,12 @@ sealed partial class Preferences
         {
             // Do not replace a newer copy or a damaged file with stale in-memory state.
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(target))!);
-            if (signature == null ? File.Exists(target) : !File.Exists(target) || Digest(File.ReadAllBytes(target)) != signature)
+            if (signature == null ? File.Exists(target) || File.Exists(target + ".bak") : !File.Exists(target) || Digest(File.ReadAllBytes(target)) != signature)
             {
                 SaveBlocked = true;
                 return false;
             }
-            byte[] data = JsonSerializer.SerializeToUtf8Bytes(this);
+            byte[] data = JsonSerializer.SerializeToUtf8Bytes(this, SettingsJson);
             if (Digest(data) == signature)
                 return true;
             if (!WriteAtomically(target, data, target + ".bak"))

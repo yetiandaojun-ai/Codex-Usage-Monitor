@@ -137,6 +137,7 @@ public partial class Dashboard : Window
                 Close();
                 return;
             }
+            ApplyApprovedMode();
             loginVersion = HistoryOnly ? 0 : source.LoginVersion();
             if (preview == null)
                 SetupTray();
@@ -160,15 +161,6 @@ public partial class Dashboard : Window
                 Close();
                 return;
             }
-            if (HistoryOnly)
-            {
-                syncComplete = true;
-                if (page == 0)
-                    page = 3;
-                Header();
-                Sidebar();
-                Render(true);
-            }
             if (prefs.StartMini && !HistoryOnly)
                 ToggleMini();
             timer.Tick += (_, _) => Tick();
@@ -189,6 +181,7 @@ public partial class Dashboard : Window
                 QueueLayout();
             }
         };
+        Task? cleanup = null;
         Closing += (_, e) =>
         {
             if (preview == null && !closing && prefs.CloseToTray)
@@ -197,6 +190,7 @@ public partial class Dashboard : Window
                 Hide();
                 return;
             }
+            cleanup ??= BeginShutdown();
             if (!IsSample && prefs.LocalAccess && profileReady && !prefs.SaveBlocked)
             {
                 SaveBounds();
@@ -205,16 +199,13 @@ public partial class Dashboard : Window
         };
         Closed += (_, _) =>
         {
+            cleanup ??= BeginShutdown();
             DisposeMaterial();
             CancelFxRequest();
             if (preview == null)
                 Microsoft.Win32.SystemEvents.UserPreferenceChanged -= SystemThemeChanged;
             FloatClose();
-            if (ready && !IsSample)
-                SyncMonths(true);
-            closing = true;
-            shutdown.Cancel();
-            timer.Stop();
+            WaitForShutdown(cleanup);
             book?.Dispose();
             if (preview == null)
                 Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= DisplayChanged;
@@ -468,6 +459,18 @@ public partial class Dashboard : Window
         Notify(T("无法保存偏好，设置仅在本次生效", "Couldn't save preferences. Changes apply to this session."));
         return false;
     }
+    void ApplyApprovedMode()
+    {
+        // A fresh profile starts in local-only mode while consent is pending.
+        // Rebind the controls after approval, even if no language/theme changed.
+        syncComplete = HistoryOnly;
+        if (HistoryOnly && page == 0)
+            page = 3;
+        Header();
+        Sidebar();
+        Render(true);
+    }
+
     void Notify(string text)
     {
         notice = text;

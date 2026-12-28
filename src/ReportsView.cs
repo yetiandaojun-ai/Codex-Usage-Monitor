@@ -113,6 +113,9 @@ public partial class Dashboard
             Notify(T("所选范围暂无报告数据", "No report data in this range"));
             return;
         }
+        var ticket = PrepareReportExport();
+        if (ticket == null)
+            return;
         var text = ReportCsv(reportViewRows, reportPublicScope);
         var file = new SaveFileDialog
         {
@@ -120,8 +123,7 @@ public partial class Dashboard
             Filter = T("CSV 表格|*.csv", "CSV files|*.csv"),
             FileName = "Codex-" + ReportModes[reportMode] + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss")
         };
-        var ticket = PrepareExport(true);
-        if (ticket == null || file.ShowDialog(this) != true || !ConfirmExport(ticket))
+        if (file.ShowDialog(this) != true || !ConfirmExport(ticket))
             return;
         try
         {
@@ -233,6 +235,7 @@ public partial class Dashboard
     {
         stats = new();
         exportList = new();
+        displayedReportTicket = null;
         if (reportMode == 2)
         {
             reportViewRows.Clear();
@@ -242,7 +245,8 @@ public partial class Dashboard
         int d = reportPeriod == 0 ? 1 : reportPeriod == 1 ? 7 : 30;
         var date = DateTime.Today.AddDays(1 - d);
         long start = Unix(date), now = Now;
-        var all = ReportRows().Where(r => r.Time >= start && r.Time <= now).ToList();
+        var sourceRows = ReportSnapshot(now);
+        var all = sourceRows.Rows.Where(r => r.Time >= start && r.Time <= now).ToList();
         var rows = reportProject == null ? all : all.Where(r => ReportProjectKey(r.Project) == reportProject).ToList();
         var total = stats = Totals.Sum(rows, tariff, now, 0);
         var groups = GroupReport(rows, tariff, now, projects ? -1 : reportDimension, accounts.Salt, prefs.ShowTitles);
@@ -260,6 +264,8 @@ public partial class Dashboard
         string className = projects ? T("项目", "Project") : ReportDimensions[reportDimension];
         string scope = reportProject == null ? T("全部项目", "All projects") : ProjectCaption(reportProject, accounts.Salt);
         reportPublicScope = T($"{date:yyyy-MM-dd} 至 {now.Local():yyyy-MM-dd HH:mm} · {scope} · {className}", $"{date:yyyy-MM-dd} to {now.Local():yyyy-MM-dd HH:mm} · {scope} · {className}");
+        if (reportViewRows.Count > 0)
+            displayedReportTicket = CaptureExport(Array.Empty<Entry>(), sourceRows.Revision);
         var root = Stack();
         string topLabel = T($"本机全部账号 · {date:MM/dd} 至 {DateTime.Today:MM/dd}", $"All local accounts · {date:MM/dd} – {DateTime.Today:MM/dd}");
         if (reportProject != null)

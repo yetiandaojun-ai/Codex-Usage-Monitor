@@ -30,7 +30,7 @@ public partial class Dashboard
         var result = new List<(Limit Window, List<Entry> Rows)>();
         foreach (var period in periods)
         {
-            if ((plan.Length > 0 && period.Plan != plan) || period.Reset + 10 <= start)
+            if ((plan.Length > 0 && period.Plan != plan) || period.Reset + 40 <= start)
                 continue;
             var rows = read(period).Where(r => r.Time >= start && r.Time <= now && seen.Add(r.Id)).ToList();
             if (rows.Count > 0)
@@ -39,7 +39,7 @@ public partial class Dashboard
         return result;
     }
     string DayName => dayPlan switch { null => T("未选择套餐", "No plan selected"), "" => T("全部套餐", "All plans"), _ => PlanLabel(dayPlan) };
-    string DailyCaption => "Codex · " + DayName + " · " + (daySelected?.ToString("yyyy-MM-dd", US) ?? T($"最近 {days} 个自然日", $"Last {days} calendar days"));
+    string DailyCaption => T("Codex · 本机全部账号 · ", "Codex · All local accounts · ") + DayName + " · " + (daySelected?.ToString("yyyy-MM-dd", US) ?? T($"最近 {days} 个自然日", $"Last {days} calendar days"));
     string? dailyToolsKey;
     Grid? dailyToolsHost;
     readonly Dictionary<string, RadioButton> planButtons = new();

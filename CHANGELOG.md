@@ -1,5 +1,31 @@
 # Changelog / 更新日志
 
+## 3.4.0 · 本地候选版 / Local release candidate
+
+**尚未上传或发布。** 从托盘退出旧版，备份整个 `%LOCALAPPDATA%\CodexUsageMonitor` 和自定义 `rates.json`。相同 `CODEX_HOME` 下沿用 3.3.0 或 3.3.1 的档案。从 3.2.1 直接升级时，首次设置时仅在旧记录全部属于该目录的情况下勾选导入。新版保存并行额度窗口和月报来源信息，旧版回写可能丢失这些字段。避免交替运行，回退时请[还原升级前的完整备份](docs/installation.md)。
+
+- **账号和请求**　逐笔核对原始读数与合并后的周期，拦截可能同时属于两个账号的请求。缺少套餐名但归属唯一的请求仍可导出。账本保存成功后才使用新编号，避免换号后误接旧轨迹。
+- **日志和费用**　同一响应的多个副本计数不一致时，两组用量均不计入已核实合计。超长日志按必要字段解析，无法识别的额度边界会停止跨批匹配。项目名损坏时保留有效请求。速度档无效时保留 Token，暂停该笔计价，避免沿用旧 Fast 费率。
+- **月度报告**　核对日志目录和额度轨迹的覆盖情况，来源缺失时保留上次可核实的数据。计价告警不再阻止整份月报更新。无套餐读数先核对整个周期，再按日、月汇总，避免仅因跨过零点就改变归属。
+- **额度和预测**　同组短窗口与周窗口一起更新。换号、重启或离线后，已核实且仍有效的短窗口限制继续生效。窗口到期等待更新时，主窗、悬浮窗和多账号汇总暂停相应估算。
+- **任务和导出**　按已保存的任务周期统一两处导出。例行复核期间保留比较选择，确认后恢复差额。已核实的边界请求不会因周期起点小幅漂移而从详情和 CSV 消失。导出前和保存时核对报告所用的数据版本。
+- **同步和设置**　切到历史模式或更换程序路径时取消旧连接的查询，退出时限时清理通道。系统时钟回拨后重新核对登录、日志和额度。空设置对象、缺失的关键字段和非有限坐标进入恢复流程，保护有效备份。
+- **桌面操作**　首次连接后按实际模式更新侧栏和同步入口。操作反馈与持续异常分别显示。历史模式提供极简和账号快照，停用实时指标并保留联网偏好。
+- **构建和打包**　隔离父目录的构建设置。在线审计无法获取公告时停止构建。按版本核验并交付三个 ZIP 与一份校验清单，不覆盖已有版本目录。
+
+**This candidate has not been uploaded or published.** Exit the old version from the tray, back up the entire `%LOCALAPPDATA%\CodexUsageMonitor` folder and save any custom `rates.json`. For the same `CODEX_HOME`, 3.4.0 reuses a 3.3.0 or 3.3.1 profile. Import from 3.2.1 at first setup only if all the records belong there. Older builds can discard the new concurrent limits and monthly source information. Avoid alternating versions and [restore the full pre-upgrade backup](docs/installation.md) before rolling back.
+
+- **Accounts**　Check each request against both its original and grouped periods. Block ambiguous ownership and allow a unique match even without a plan label. Use new account numbers only after the ledger is saved to prevent an account from inheriting another account’s history.
+- **Logs and costs**　Exclude both disputed counts when copies of one response disagree. Extract relevant fields from long events, stop matching at unreadable quota boundaries and retain valid usage despite a damaged project name. An invalid speed tier clears a previous Fast rate and keeps the tokens unpriced.
+- **Monthly reports**　Keep verified data when a contributing log folder or quota history is unavailable. Pricing warnings alone no longer block the report. Resolve unlabeled readings across the available cycle before grouping by day or month.
+- **Quota**　Update matching short and weekly readings together. Keep valid short limits across account switches, restarts and outages. Pause affected forecasts in the dashboard, floating window and totals while waiting for a new reading at reset.
+- **Tasks and exports**　Both export paths use the stopped task’s saved period. Keep comparison selections during routine checks and restore differences once verified. Preserve boundary requests in details and CSVs when cycle starts drift slightly. Recheck the report’s data version at export and save time.
+- **Sync and recovery**　Cancel old CLI queries when switching to history mode or changing executable paths. Limit cleanup time at exit. Recheck sign-in, logs and quota after a clock rollback. Protect valid settings backups after empty objects, missing fields or non-finite coordinates.
+- **Desktop**　Refresh sidebar and sync controls after first setup. Show action feedback alongside persistent errors. History mode offers compact and snapshot views, pauses live controls and keeps sync preferences.
+- **Packaging**　Isolate parent build inputs, fail the online audit when advisories cannot be retrieved and deliver all three archives with their checksums in a dedicated version directory. Existing versions stay intact.
+
+[3.4.0 回归清单与人工复核 · Regression checklist and manual checks](tests/README.md)
+
 ## 3.3.1 · 本地候选版 / Local release candidate
 
 **尚未上传或发布。** 先从托盘退出旧版并备份。3.3.0 与 3.3.1 在同一 `CODEX_HOME` 下共用档案，无需重新导入。从 3.2.1 直接升级时，首次启用目录前请核对[旧档案的来源](docs/installation.md)，再决定是否勾选导入。

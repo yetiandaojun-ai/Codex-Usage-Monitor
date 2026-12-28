@@ -146,7 +146,6 @@ public partial class Dashboard
 {
     // The window region reveals a grip *inside* the work area: no spill onto adjacent monitors.
     bool floatExpanded, floatPass, floatDialog, floatResizing;
-    bool FloatCompact => prefs.MiniCompact && !floatExpanded;
     long floatWakeUntil, floatAway;
     Rect? hoverOrigin;
     int floatAddedBits;
@@ -470,7 +469,7 @@ public partial class Dashboard
                 return;
             RevealFloat();
             floatAway = 0;
-            if (prefs.FloatHover && FloatCompact && !prefs.MiniMulti)
+            if (FloatHover && MiniMode == 1)
                 ResizeFloating(true, false);
         };
         MouseLeave += (_, _) => floatAway = Environment.TickCount64;
@@ -503,7 +502,7 @@ public partial class Dashboard
         if (IsMouseOver)
         {
             floatAway = 0;
-            if (prefs.FloatHover && FloatCompact && !prefs.MiniMulti)
+            if (FloatHover && MiniMode == 1)
                 ResizeFloating(true, false);
             return;
         }

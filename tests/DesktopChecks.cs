@@ -32,6 +32,12 @@ internal static class StateTests
         };
         Check(MonitorRules.Resolve(null, same, now) == null, "no login inferred from latest log");
         Check(MonitorRules.Resolve(q, different, now) == q, "plan isolation");
+        var unlabeledLive = q with
+        {
+            Plan = ""
+        };
+        Check(MonitorRules.Resolve(unlabeledLive, same, now) == unlabeledLive,
+            "an account without a reported plan cannot borrow a named quota");
         Check(MonitorRules.Resolve(q, same, now)?.Used == 94, "use fresh quota");
         Check(MonitorRules.Resolve(q, same, q.Reset) == null, "expired quota");
         var day = new DateTime(2026, 12, 27);

@@ -8,12 +8,13 @@ Use Windows x64, PowerShell 7 and the [.NET SDK](https://dotnet.microsoft.com/do
 dotnet --version
 pwsh -NoProfile -File ./scripts/check-source.ps1
 pwsh -NoProfile -File ./scripts/test-release-inputs.ps1
+pwsh -NoProfile -File ./scripts/test-release-assets.ps1
 pwsh -NoProfile -File ./scripts/build.ps1
 pwsh -NoProfile -File ./scripts/test.ps1 -NoBuild -IncludePreview
 .\artifacts\build\CodexUsageMonitor.exe --demo
 ```
 
-These checks also work in the extracted source ZIP. By default, the build restores [locked packages](src/packages.lock.json) with NuGet auditing. Restore and advisory data may require network access. Run `scripts/test.ps1` without `-NoBuild` to rebuild. With the SDK and all required packages cached, add `-Offline` to `build.ps1`, `test.ps1` or `package.ps1`. This keeps locked restore, uses an empty local feed and skips the advisory check. CI still needs the online audit.
+These checks also work in the extracted source ZIP. By default, the build restores [locked packages](src/packages.lock.json) with NuGet auditing. Restore and advisory data may require network access. Failure to retrieve advisories (`NU1900`) and vulnerability warnings (`NU1901`–`NU1904`) fail the online build. Run `scripts/test.ps1` without `-NoBuild` to rebuild. With the SDK and all required packages cached, add `-Offline` to `build.ps1`, `test.ps1` or `package.ps1`. This keeps locked restore, uses an empty local feed and skips the advisory check. CI still needs the online audit.
 
 For intentional dependency changes, review the NuGet metadata and notices, run `dotnet restore src/UsageDesk.csproj --force-evaluate` and inspect the lockfile diff.
 
@@ -44,15 +45,24 @@ Keep per-request data separate from the account's shared quota. Check duplicated
 
 ## Packages and checks
 
-Use Git with a clean checkout at the local tag matching the project version. For this candidate `-Tag` defaults to `v3.3.1`. A source ZIP has no Git history and supports the build and test commands above.
+Version 3.4.0 is a local candidate. It has not been uploaded or published. Packaging requires a clean checkout and a local tag matching both the project version and `HEAD`. For this candidate `-Tag` defaults to `v3.4.0`. A source ZIP has no Git history and supports the build and test commands above.
 
 ```powershell
-pwsh -NoProfile -File ./scripts/package.ps1 -Tag v3.3.1
+pwsh -NoProfile -File ./scripts/package.ps1 -Tag v3.4.0
 ```
 
-The script exports the tagged commit, compares the source ZIP inventory with the tag, and builds and tests the extracted source. It checks the SDK, version and MSBuild `Compile` inputs against the source manifest. [The isolation test](scripts/test-release-inputs.ps1) exercises ignored backup and extra source files in a temporary fixture. Keep private data out of source folders even when Git ignores it.
+The script exports the tagged commit, compares the source ZIP inventory with the tag, and builds and tests the extracted source. It checks the SDK, version, company metadata and MSBuild `Compile` inputs. [The isolation test](scripts/test-release-inputs.ps1) places `Directory.Build.props`, `Directory.Build.targets`, `Directory.Packages.props` and `Directory.Build.rsp` above a temporary project. It also checks ignored backups and extra sources disguised as generated files. Keep private data out of source folders even when Git ignores it.
 
-After packaging, look under `artifacts/release/` for `CodexUsageMonitor-3.3.1-source.zip`, the `win-x64-portable` and `win-x64-lite` ZIPs and a three-entry `SHA256SUMS`. The script extracts both Windows packages, checks their contents and runs tests. The portable archive includes runtime notices.
+The script extracts both Windows packages, checks their contents and runs offline tests. The portable archive includes runtime notices. After verifying all three hashes it moves the staged directory into place in one operation. Expect exactly these files under `artifacts/release/v3.4.0/`.
+
+```text
+CodexUsageMonitor-3.4.0-source.zip
+CodexUsageMonitor-3.4.0-win-x64-portable.zip
+CodexUsageMonitor-3.4.0-win-x64-lite.zip
+SHA256SUMS
+```
+
+The script refuses an existing version directory, even an empty one. For another run, preserve it elsewhere or use a fresh checkout. [Release asset checks](scripts/test-release-assets.ps1) use small synthetic archives to exercise consecutive versions, interrupted handoff, duplicate targets, unexpected files, duplicate manifest entries and altered archives.
 
 [CI](.github/workflows/ci.yml) covers pull requests, main pushes and manual dispatch. [Package checks](.github/workflows/release.yml) require a matching version tag, including on manual dispatch. They verify three hashes and rebuild from the source ZIP with cached dependencies. They retain workflow artifacts without publishing a release.
 
@@ -65,6 +75,8 @@ After packaging, look under `artifacts/release/` for `CodexUsageMonitor-3.3.1-so
 
 ## 中文快速说明
 
-在 Windows x64 安装 PowerShell 7 和 .NET SDK 8.0.424。源码 ZIP 解压后可执行上方检查、构建和测试命令。依赖已缓存时，构建、测试与打包脚本可加 `-Offline`。离线仍锁定依赖，跳过 NuGet 安全公告检查。
+在 Windows x64 安装 PowerShell 7 和 .NET SDK 8.0.424。源码 ZIP 解压后可执行上方检查、构建和测试命令。依赖已缓存时，构建、测试与打包脚本可加 `-Offline`。离线仍锁定依赖，跳过 NuGet 安全公告检查。在线审计遇到公告获取失败或漏洞警告时停止构建。
 
-打包需要干净的 Git 工作树，当前提交须与本地 `v3.3.1` 标签一致。两个 Windows 包从核对过的源码 ZIP 构建。脚本只在本地生成三个 ZIP 与 `SHA256SUMS`。回归测试只用合成数据，真实对账命令和输出不得进入自动化或提交记录。
+3.4.0 是本地候选版，尚未上传或发布。打包需要干净的 Git 工作树，当前提交须与本地 `v3.4.0` 标签一致。两个 Windows 包从核对过的源码 ZIP 构建。三个 ZIP 与 `SHA256SUMS` 核验齐全后，整个目录一次移入 `artifacts/release/v3.4.0/`。已有同版目录时拒绝覆盖，即使目录为空。重跑前请另存该目录，或使用新的检出目录。脚本只在本地打包，工作流保留产物，不自动创建公开发行版。
+
+回归时请用[合成数据清单](tests/README.md)，分开记录离线测试、WPF 预览和人工复核结果。真实对账命令和输出不得进入自动化或提交记录。

@@ -58,9 +58,10 @@ public partial class Dashboard
     static string SnapshotStatus(bool offline, bool readFailed) => offline ? T("离线快照", "Offline snapshot") :
         readFailed ? T("本机读取失败", "Local scan failed") : T("等待新快照", "Awaiting sync");
 
+    static QuotaForecast PendingForecast => new(T("等待新读数 · 预测暂停", "Awaiting sync · Forecast paused"),
+        T("新周期额度尚未确认", "New balance unconfirmed"), true, true, true);
     QuotaForecast ForecastFor(Limit q, IReadOnlyList<Limit> limits, Pace pace) => refreshPending
-        ? new(T("额度更新中 · 预测暂停", "Refreshing quota · Forecast paused"),
-            T("等待新周期读数", "Awaiting the new window"), true, true, true)
+        ? PendingForecast
         : DescribeForecast(q, limits, pace, Now, fallback, fetchFailed);
 
     // A rate is measured against the accounting cycle only. Any exhausted
@@ -181,7 +182,7 @@ public partial class Dashboard
             Pad(FitMetric(Txt(forecast.Detail, 12.5, Sub)), 0, 4));
         FrameworkElement available;
         if (forecast.Snapshot)
-            available = refreshPending || getting ? Chip(T("同步中…", "Syncing…")) :
+            available = refreshPending && !offline || getting ? Chip(T("同步中…", "Syncing…")) :
                 ActionButton(T("重新同步", "Sync again"), Manual, "refresh");
         else if (forecast.Paused)
             available = Chip(T("预测暂停", "Forecast paused"), Warm, Light);

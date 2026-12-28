@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Windows.Controls;
 
 namespace UsageDesk;
 
@@ -175,10 +176,12 @@ public partial class Dashboard
         var file = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "sessions")).FullName, "pending.jsonl");
         var cache = Path.Combine(root, "cache");
         long[] delays = { 599, 601, 86400 };
-        void Write(bool marked, bool withdraw = false)
+        void Write(bool marked, bool withdraw = false, int[]? offsets = null)
         {
             var lines = new List<string>();
-            foreach (var delay in delays.Reverse())
+            var events = offsets == null ? delays.Reverse().Select(d => (d, 0)) :
+                offsets.Select((offset, i) => (800L - 30 * i, offset));
+            foreach (var (delay, offset) in events)
             {
                 if (withdraw && delay == 601)
                     continue;
@@ -193,9 +196,9 @@ public partial class Dashboard
                         response_id = $"response-{delay}",
                         usage = new
                         {
-                            input_tokens = 100000,
+                            input_tokens = 100000 + offset,
                             output_tokens = 10,
-                            total_tokens = 100010
+                            total_tokens = 100010 + offset
                         }
                     }
                 }));
@@ -214,7 +217,7 @@ public partial class Dashboard
                                 primary = new
                                 {
                                     window_minutes = 10080,
-                                    resets_at = window.Reset,
+                                    resets_at = window.Reset + offset,
                                     used_percent = 30
                                 }
                             }
@@ -223,11 +226,11 @@ public partial class Dashboard
             }
             File.WriteAllLines(file, lines);
         }
-        Dashboard Create(Journal journal)
+        Dashboard Create(Journal journal, int offset = 0)
         {
-            var app = new Dashboard(root) { book = journal, ready = true, live = window };
-            app.accountId = app.accounts.Observe("owner", window);
-            app.accounts.BindWindows(journal.Windows(now), null, now);
+            var app = new Dashboard(root) { book = journal, ready = true, live = window with { Reset = window.Reset + offset } };
+            app.accountId = app.accounts.Observe("owner", app.live);
+            app.RebindWindows(now);
             return app;
         }
         Write(false);
@@ -306,5 +309,159 @@ public partial class Dashboard
         var ambiguous = resumed.JobSnapshot(drift, "已停止", now);
         check(resumed.accounts.Conflict(drift.Window) && resumed.JobConflict(drift) && ambiguous.Incomplete &&
             ambiguous.Values.Calls == 0 && !Allowed(), "overlap through a shared anchor invalidates the task and export");
+
+        void Scan(params int[] offsets)
+        {
+            Write(true, offsets: offsets);
+            journal.Scan(now);
+            check(journal.Faults == 0, "valid job records");
+        }
+        Measurement Meter(Dashboard app) => new(now - 900, 0, window.Plan, app.live!.Reset, window.Minutes, app.accountId, "task");
+        void Refresh(Dashboard app)
+        {
+            app.RebindWindows(now);
+            app.SyncCurrent(true);
+            app.SyncJobs();
+            app.period = Measuring;
+            app.Compute();
+        }
+        Scan(0);
+        var pair = Create(journal);
+        int other = pair.accounts.Observe("other", window with
+        {
+            Reset = window.Reset + 40
+        });
+        pair.EndJob(Meter(pair), now - 650, "已停止");
+        Refresh(pair);
+        var original = pair.prefs.Jobs.Single();
+        check(!pair.JobBlocked(original) && original.Values.Calls == 1, "separate owner before a bridge arrives");
+        foreach (var order in new[] { new[] { 0, 20 }, new[] { 20, 0 }, new[] { 0, 20, 20 } })
+        {
+            Scan(order);
+            // Even before the next raw-window bind, the snapshot must check
+            // the original meter of each row in the merged period.
+            var direct = pair.JobSnapshot(original.Meter, "已停止", now);
+            check(pair.JobConflict(original.Meter) && direct.Incomplete && direct.Values.Calls == 0,
+                "a conflicting request must block direct task snapshots");
+            Refresh(pair);
+            var saved = pair.prefs.Jobs.Single();
+            check(pair.JobBlocked(saved) && saved.Values == original.Values && pair.exportList.Count == 0 &&
+                !pair.JobExportReady && !pair.CheckJobExport(saved, pair.JobExportContext(), journal.Collect(window, now), out _),
+                "a bridge pauses both exports and preserves the last verified totals");
+        }
+        Scan(0, 20, 40);
+        using (var restarted = new Journal(root, Path.Combine(root, "restart")))
+        {
+            restarted.Scan(now);
+            var restored = Create(restarted);
+            restored.accounts = JsonSerializer.Deserialize<AccountLedger>(JsonSerializer.Serialize(pair.accounts))!;
+            restored.RebindWindows(now);
+            foreach (var (owner, offset) in new[] { (pair.accountId, 0), (other, 40) })
+            {
+                var meter = original.Meter with
+                {
+                    Account = owner,
+                    Reset = window.Reset + offset
+                };
+                check(restored.JobConflict(meter) && restored.JobEntries(meter, now).Count == 0,
+                    "neither account can claim an ambiguous row after reopening the ledger and journal");
+            }
+        }
+        Scan(0);
+        Refresh(pair);
+        check(!pair.JobBlocked(pair.prefs.Jobs.Single()) && pair.JobExportReady, "removing the bridge restores the task");
+
+        foreach (var (anchor, saved, live, calls) in new[] { (0, 0, 25, 1), (25, 25, 0, 2), (0, 25, 0, 0) })
+        {
+            Scan(0, 40, 40);
+            var app = Create(journal, anchor);
+            app.live = window with
+            {
+                Reset = window.Reset + saved,
+                Stamp = now - 950
+            };
+            app.accounts.Observe("owner", app.live);
+            app.EndJob(Meter(app), now - 650, "已停止");
+            app.live = window with
+            {
+                Reset = window.Reset + live,
+                Stamp = now - 1
+            };
+            app.accounts.Observe("owner", app.live);
+            Refresh(app);
+            var stopped = app.prefs.Jobs.Single();
+            var shown = app.JobEntries(stopped.Meter, now);
+            var expected = app.JobExportContext();
+            var ticket = app.PrepareExport();
+            bool allowed = app.CheckJobExport(stopped, expected, shown, out var csv);
+            if (calls == 0)
+            {
+                check(ticket == null && !allowed && stopped.Incomplete && app.exportList.Count == 0,
+                    "a live correction cannot bridge the task to an unowned period");
+                continue;
+            }
+            check(ticket != null && app.ExportStillValid(ticket) && allowed && csv.Count == calls &&
+                ticket.Rows.SequenceEqual(csv) && JobNumbers.From(app.stats) == stopped.Values &&
+                stopped.Values.Cash > 0, "both exports use identical requests, tokens and charges after reset corrections");
+            app.offline = true;
+            check(!app.JobExportReady && !app.CheckJobExport(stopped, expected, shown, out _),
+                "both stopped task exports wait for an active login");
+            app.offline = false;
+            app.page = 1;
+            app.exportList = shown.Take(1).ToList();
+            check(app.JobExportReady, "a filtered session may export part of a verified task");
+            app.exportList = journal.Collect(app.live, now);
+            check(!app.JobExportReady, "a filtered session cannot substitute requests from another period");
+            app.page = 0;
+            app.exportList = shown;
+            app.usage = app.usage.Select(r => r with { Id = r.Id + "-replaced" }).ToList();
+            check(!app.JobExportReady, "the same totals cannot substitute for different task request IDs");
+            Scan(0, 40, 40, saved == 0 ? 0 : 40);
+            Refresh(app);
+            check(app.exportList.Count == calls + 1 && !app.ExportStillValid(ticket!) &&
+                !app.CheckJobExport(stopped, expected, shown, out _), "late rows invalidate both open save dialogs");
+        }
+        foreach (int count in new[] { 33, 65 })
+        {
+            var app = Create(journal);
+            for (int i = 0; i < count; i++)
+            {
+                var m = Meter(app) with
+                {
+                    Start = now - 500 + i * 4,
+                    Id = $"job-{i}"
+                };
+                app.EndJob(m, m.Start + 2, "已停止");
+            }
+            for (int i = 0; i < count; i += 32)
+                app.SyncJobs();
+            check(app.jobRemaining == 0 && !app.prefs.Jobs.Any(app.JobBlocked), "initial verification completed");
+            var a = app.jobA = app.prefs.Jobs[0].Meter.Id;
+            var b = app.jobB = app.prefs.Jobs[^1].Meter.Id;
+            app.accounts.Observe("owner", window with
+            {
+                Stamp = now - 1
+            });
+            app.RebindWindows(now);
+            app.SyncJobs();
+            app.JobsView();
+            check(app.jobA == a && app.jobB == b, "a routine refresh keeps both selections");
+            Scan(0, count);
+            app.RebindWindows(now);
+            for (int i = 0; i < count; i += 32)
+            {
+                app.SyncJobs();
+                bool comparing = InView<TextBlock>(app.JobsView()).Any(t => t.Text == T("差额", "Difference"));
+                check(app.jobA == a && app.jobB == b && comparing == (i + 32 >= count),
+                    "each verification batch keeps the comparison and resumes after the final batch");
+            }
+            app.prefs.Jobs.RemoveAt(0);
+            app.JobsView();
+            check(app.jobA == b && app.jobB == null, "an absent task leaves the other selection in place");
+            app.accounts.Observe("other", window);
+            app.SyncJobs();
+            app.JobsView();
+            check(app.jobA == null && app.jobB == null, "a confirmed account conflict clears the selection");
+        }
     }
 }

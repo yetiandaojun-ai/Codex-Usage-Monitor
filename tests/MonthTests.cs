@@ -126,7 +126,9 @@ internal static class MonthTests
                 var scan = journal.Capture(now);
                 Check(scan.Faults == 0 && scan.Rows.Count == expected, "synthetic scan " + expected);
                 var monthly = new MonthStore(path);
-                monthly.Update(scan.Rows, rates, now, scan.Readings, scan.Faults, scan.Revision);
+                monthly.UpdateFromScan(scan, rates, now);
+                Check(monthly.Warning.Length == 0 && monthly.Snapshot.Revision == scan.Revision,
+                    "complete scan publishes its journal revision");
                 var saved = new MonthStore(path);
                 var totals = Totals.Sum(scan.Rows, rates, now, 0);
                 Check(saved.Warning.Length == 0 && saved.Months.Sum(x => x.Calls) == expected &&
@@ -162,6 +164,172 @@ internal static class MonthTests
             reloaded.Update(new() { a }, rates, now, Array.Empty<Limit>(), revision: 12);
             reloaded.Update(new(), rates, now, Array.Empty<Limit>(), revision: 11);
             Check(reloaded.Months.Single().Calls == 1, "an older revision cannot replace a later one");
+            reloaded.Update(new(), rates, now, Array.Empty<Limit>(), faults: 1, revision: 13);
+            Check(reloaded.Snapshot.Revision == 12 && reloaded.Months.Single().Calls == 1,
+                "a failed scan cannot relabel the previous report with a newer revision");
+
+            // Use a fresh journal and reload the persisted report on both sides of every failure.
+            MonthStore Reopen(string folder, bool warning = false, MeterArchive? history = null)
+            {
+                using var journal = new Journal(folder, Path.Combine(folder, "cache"));
+                journal.Scan(now);
+                var monthly = Path.Combine(folder, "months.json");
+                var report = new MonthStore(monthly);
+                report.UpdateFromScan(journal.Capture(now), rates, now, history?.Reads, history?.Failed ?? false,
+                    history?.Loaded ?? false);
+                var disk = new MonthStore(monthly);
+                Check((report.Warning.Length > 0) == warning && disk.Months.SequenceEqual(report.Months) &&
+                    disk.Snapshot.Revision == 0, "disk totals, warning and fresh process revision " + Path.GetFileName(folder));
+                return disk;
+            }
+            var split = root.CreateSubdirectory("split").FullName;
+            string current = Directory.CreateDirectory(Path.Combine(split, "sessions")).FullName;
+            string detached = Path.Combine(split, "disconnected");
+            string liveLog = Path.Combine(current, "active.jsonl");
+            File.WriteAllText(liveLog, Meter(first, 54));
+            Check(Reopen(split).Months.Single() is { Calls: 0, Used: 54 }, "quota-only root");
+            Directory.Move(current, detached);
+            Check(Reopen(split, true).Months.Single() is { Calls: 0, Used: 54 }, "missing quota-only root");
+            Directory.Move(detached, current);
+            string archived = Directory.CreateDirectory(Path.Combine(split, "archived_sessions")).FullName;
+            string olderLog = Path.Combine(archived, "older.jsonl");
+            File.WriteAllText(liveLog, Usage("synthetic-current", first));
+            File.WriteAllText(olderLog, Usage("synthetic-earlier", first + 60));
+            Check(Reopen(split).Months.Single().Tokens == 210, "both roots restored");
+            string splitFile = Path.Combine(split, "months.json");
+            string intact = File.ReadAllText(splitFile);
+            Check(!intact.Contains(split) && !intact.Contains("synthetic-current"), "source coverage stores no paths or ids");
+            Directory.Move(current, detached);
+            Check(Reopen(split, true).Months.Single().Tokens == 210 && File.ReadAllText(splitFile) == intact,
+                "one root unavailable even though the other still has data");
+            var legacyJson = System.Text.Json.Nodes.JsonNode.Parse(intact)!.AsObject();
+            legacyJson.Remove("ActiveRoots");
+            legacyJson.Remove("TrailThrough");
+            File.WriteAllText(splitFile, legacyJson.ToJsonString());
+            Check(Reopen(split, true).Months.Single().Tokens == 210, "older archive with no source markers is protected");
+            Directory.Move(detached, current);
+            Check(Reopen(split).Months.Single().Tokens == 210, "recovered scan records provenance on an older archive");
+            Directory.Move(archived, detached);
+            Check(Reopen(split, true).Months.Single().Tokens == 210, "missing archive root also protects the report");
+            Directory.Move(detached, archived);
+            File.Delete(olderLog);
+            Check(Reopen(split).Months.Single().Tokens == 105, "readable empty folder permits withdrawal");
+            Directory.Delete(archived);
+            File.Delete(liveLog);
+            Check(Reopen(split).Months.Count == 0, "empty folder has no continuing source obligation");
+
+            var quota = root.CreateSubdirectory("quota").FullName;
+            var quotaLog = Path.Combine(Directory.CreateDirectory(Path.Combine(quota, "sessions")).FullName, "usage.jsonl");
+            File.WriteAllText(quotaLog, Usage("logged", first));
+            var quotaFile = Path.Combine(quota, "trail.json");
+            MeterArchive History() => MeterArchive.Open(quotaFile, "synthetic");
+            var trail = History();
+            trail.Observe(1, new(reset, 10080, 84, "pro", first + 120));
+            trail.Observe(2, new(reset, 10080, 63, "plus", first + 180));
+            var before = Reopen(quota, history: History());
+            Check(before.Months.Single() is { Calls: 1, Periods: 2, Used: 147 }, "local and independent server readings");
+            File.AppendAllText(quotaLog, Usage("added", first + 60));
+            using (File.Open(quotaFile, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                var locked = Reopen(quota, true, History());
+                Check(locked.Months.Single().Calls == 2 &&
+                    locked.Readings("2026-12").SequenceEqual(before.Readings("2026-12")),
+                    "a locked trail preserves quota while complete request totals advance");
+            }
+            File.Move(quotaFile, quotaFile + ".unavailable");
+            Check(Reopen(quota, true, History()).Months.Single().Used == 147, "a missing trail is not an empty trail");
+            File.Move(quotaFile + ".unavailable", quotaFile);
+            History().Observe(1, new(reset, 10080, 86, "pro", first + 240));
+            Check(Reopen(quota, history: History()).Months.Single().Used == 149, "trail recovery accepts newer readings");
+            File.WriteAllText(quotaFile, JsonSerializer.Serialize(new MeterArchive { Generation = "synthetic" }));
+            Check(Reopen(quota, history: History()).Months.Single() is { Used: 15, Periods: 1 },
+                "a validated empty trail authorizes recomputation");
+            var serverOnly = root.CreateSubdirectory("server-only").FullName;
+            Check(Reopen(serverOnly, history: server).Months.Single() is { Used: 84, Calls: 0 },
+                "a server-only profile does not require a local log directory");
+            Check(Reopen(serverOnly, true).Months.Single().Used == 84, "missing server-only trail retains its reading");
+            server.Observe(1, new(reset, 10080, 88, "pro", midnight + 60));
+            Check(Reopen(serverOnly, history: server).Months.Single().Used == 88,
+                "recovery with no log roots can still refresh quota history");
+
+            var rebuilt = root.CreateSubdirectory("rebuilt").FullName;
+            string rebuiltFile = Path.Combine(rebuilt, "history.json");
+            MeterArchive RebuiltHistory() => MeterArchive.Open(rebuiltFile, "synthetic");
+            var originalTrail = RebuiltHistory();
+            originalTrail.Observe(1, new(reset, 10080, 84, "pro", first + 120));
+            originalTrail.Observe(2, new(reset, 10080, 63, "plus", first + 180));
+            Check(Reopen(rebuilt, history: originalTrail).Months.Single().Used == 147, "server trail baseline");
+            File.Move(rebuiltFile, rebuiltFile + ".saved");
+            var replacement = RebuiltHistory();
+            replacement.Observe(1, new(reset, 10080, 86, "pro", midnight + 30));
+            Check(replacement.Loaded, "poll rebuilt the file before the monthly worker ran");
+            foreach (var opened in new[] { replacement, RebuiltHistory(), RebuiltHistory() })
+            {
+                var protectedReport = Reopen(rebuilt, true, opened);
+                Check(protectedReport.Readings("2026-12").Sum(q => q.Used) == 147 &&
+                    protectedReport.Readings("2027-01").Single().Used == 86,
+                    "a disjoint replacement trail cannot delete the prior month on first poll or restart");
+            }
+            RebuiltHistory().Observe(1, new(reset, 10080, 89, "pro", midnight + 60));
+            Check(Reopen(rebuilt, true, RebuiltHistory()).Months.Sum(m => m.Used) == 236,
+                "readings after a gap can still be corrected");
+            File.Move(rebuiltFile + ".saved", rebuiltFile, true);
+            RebuiltHistory().Observe(1, new(reset, 10080, 91, "pro", midnight + 90));
+            Check(Reopen(rebuilt, history: RebuiltHistory()).Months.Sum(m => m.Used) == 238,
+                "restoring full history ends the gap");
+            File.Move(rebuiltFile, rebuiltFile + ".saved");
+            RebuiltHistory().Observe(2, new(reset, 10080, 72, "plus", midnight + 120));
+            Check(Reopen(rebuilt, true, RebuiltHistory()).Months.Sum(m => m.Used) == 310,
+                "repeated loss preserves older readings even on the day the trail was rebuilt");
+            File.WriteAllText(rebuiltFile, JsonSerializer.Serialize(new MeterArchive { Generation = "synthetic" }));
+            Check(Reopen(rebuilt, history: RebuiltHistory()).Months.Count == 0,
+                "a validated empty archive can explicitly clear a gap");
+
+            var packed = root.CreateSubdirectory("packed").FullName;
+            var zst = Path.Combine(Directory.CreateDirectory(Path.Combine(packed, "archived_sessions")).FullName, "one.jsonl.zst");
+            using (var compressor = new ZstdSharp.Compressor())
+            {
+                var valid = compressor.Wrap(System.Text.Encoding.UTF8.GetBytes(Usage("z", first))).ToArray();
+                File.WriteAllBytes(zst, valid);
+                Check(Reopen(packed).Months.Single().Tokens == 105, "compressed log");
+                File.WriteAllBytes(zst, Array.Empty<byte>());
+                Check(Reopen(packed, true).Months.Single().Tokens == 105, "physical zero bytes cannot withdraw usage");
+                File.WriteAllBytes(zst, valid);
+                Check(Reopen(packed).Months.Single().Tokens == 105, "compressed log restored");
+                File.WriteAllBytes(zst, compressor.Wrap(Array.Empty<byte>()).ToArray());
+                Check(Reopen(packed).Months.Count == 0, "valid empty frame can withdraw usage");
+            }
+
+            long dayStart = At(2026, 12, 31, 0);
+            foreach (long stamp in new[] { dayStart, dayStart - 1, midnight - 1 })
+            {
+                long boundary = stamp == midnight - 1 ? midnight : dayStart;
+                var cycleFile = Path.Combine(root.FullName, "cycle-" + stamp + ".json");
+                var pro = new Limit(reset, 10080, 10, "pro", stamp);
+                var plus = new Limit(reset, 10080, 20, "plus", boundary + 1);
+                var blank = new Limit(reset, 10080, 90, "", boundary + 2, 7);
+                var cycles = new MonthStore(cycleFile);
+                cycles.Update(new(), rates, now, new[] { blank, plus, pro });
+                var reopened = new MonthStore(cycleFile);
+                var resolved = reopened.Months.SelectMany(m => reopened.Readings(m.Month)).ToList();
+                Check(reopened.Warning.Length > 0 && resolved.Count == 2 && resolved.Contains(pro) && resolved.Contains(plus) &&
+                    reopened.Months.Sum(m => m.Used) / reopened.Months.Sum(m => m.Periods) == 15,
+                    "a blank reading remains pending across midnight, month boundaries and restarts");
+                reopened.Update(new(), rates, now, new[] { blank, pro });
+                var resolvedMonth = stamp == midnight - 1 ? "2027-01" : "2026-12";
+                Check(reopened.Warning.Length == 0 &&
+                    reopened.Readings(resolvedMonth).Single() is { Plan: "pro", Used: 90, Cards: null },
+                    "unique cross-day match remains usable");
+            }
+            var drift = new MonthStore(null);
+            drift.Update(new(), rates, now, new[]
+            {
+                new Limit(reset, 10080, 10, "pro", first),
+                new Limit(reset + 40, 10080, 20, "pro", midnight),
+                new Limit(reset + 20, 10080, 90, "", midnight + 1)
+            });
+            Check(drift.Warning.Length > 0 && drift.Readings("2027-01").Single().Used == 20,
+                "a blank reading between distinct same-plan resets stays pending across months");
 
             var utc = TimeZoneInfo.Utc;
             var east = TimeZoneInfo.FindSystemTimeZoneById("China Standard Time");

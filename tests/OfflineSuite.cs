@@ -27,7 +27,7 @@ internal static class OfflineSuite
         PriceTests.Run(temp);
         HistoryTests.Run(temp);
         AccountTests.Run(temp);
-        ReportTests.Run();
+        ReportTests.Run(temp);
         JobTests.Run(temp);
         ProtocolTests.Run();
         SafetyTests.Run(temp);

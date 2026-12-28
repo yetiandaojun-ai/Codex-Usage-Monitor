@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
 
 namespace UsageDesk;
 internal static class ReportTests
 {
-    public static void Run()
+    public static void Run(string? temp = null)
     {
         static void Check(bool value, string label) => StateTests.Check(value, "report: " + label);
         const long now = 1798300000;
@@ -74,5 +76,208 @@ internal static class ReportTests
         Check(allUnknown.Contains(T("待定价", "Unpriced")) && !allUnknown.Contains("$0.00"), "unpriced monthly amounts");
         var summary = Dashboard.MonthlySummary(monthly, 50);
         Check(summary.Contains("2026-12") && summary.Contains("55.00%") && summary.Contains("180.75"), "month summary uses period mean");
+        if (temp != null)
+            Dashboard.VerifyReportExports(Path.Combine(temp, "report-exports"), Check);
+    }
+}
+
+public partial class Dashboard
+{
+    internal static void VerifyReportExports(string root, Action<bool, string> check)
+    {
+        var now = Now;
+        var window = new Limit(now + 3600, 300, 12, "pro", now - 20);
+        var second = window with
+        {
+            Reset = window.Reset + 1800,
+            Stamp = now - 10
+        };
+        string Record(string id, Limit q)
+        {
+            var timestamp = DateTimeOffset.FromUnixTimeSeconds(q.Stamp);
+            return JsonSerializer.Serialize(new
+            {
+                timestamp,
+                type = "token_usage_record",
+                payload = new
+                {
+                    response_id = id,
+                    model = "gpt-6.2-astra",
+                    usage = new
+                    {
+                        input_tokens = 10,
+                        output_tokens = 2
+                    }
+                }
+            }) + "\n" + JsonSerializer.Serialize(new
+            {
+                timestamp,
+                type = "event_msg",
+                payload = new
+                {
+                    type = "token_count",
+                    rate_limits = new
+                    {
+                        limit_id = "codex",
+                        plan_type = q.Plan,
+                        primary = new
+                        {
+                            window_minutes = q.Minutes,
+                            used_percent = q.Used,
+                            resets_at = q.Reset
+                        }
+                    }
+                }
+            }) + "\n";
+        }
+        var file = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "sessions")).FullName, "usage.jsonl");
+        var cache = Path.Combine(root, "cache");
+        using var journal = new Journal(root, cache);
+        void Publish(params string[] records)
+        {
+            File.WriteAllText(file, string.Concat(records));
+            journal.Scan(now);
+            check(journal.Faults == 0, "synthetic journal");
+        }
+        var named = Record("named", window);
+        var blank = Record("blank", window with
+        {
+            Plan = "",
+            Stamp = now - 15
+        });
+        var other = Record("other", second);
+        Publish(named, blank);
+        var app = new Dashboard(root) { book = journal, ready = true, live = window };
+        app.accountId = app.accounts.Observe("first", window);
+        app.RebindWindows(now);
+        app.SyncCurrent(true);
+        app.Compute();
+        ExportTicket Detail() => app.PrepareExport() ?? throw new InvalidDataException("Expected detail rows");
+        var first = Detail();
+        check(first.Rows.Length == 2 && first.Rows.Any(r => r.Meter?.Plan == "") && app.ExportStillValid(first),
+            "overview exports uniquely attributed unlabeled rows");
+        app.page = 6;
+        app.accountFocus = app.accountId;
+        app.exportList = app.AccountRows(app.accounts.Periods(app.windows, now).Where(p => p.Owner?.Id == app.accountId), 0, now);
+        var account = Detail();
+        check(first.Rows.SequenceEqual(account.Rows) && app.ExportStillValid(account), "account export shares overview attribution");
+        app.accounts.Observe("second", second);
+        Publish(named, blank, other);
+        check(app.ExportStillValid(account), "ordinary detail survives an unrelated append");
+        app.accountFocus = null;
+        app.page = 5;
+        app.dayPlan = "pro";
+        app.Compute();
+        app.Daily();
+        var daily = Detail();
+        check(daily.Rows.Length == 3 && app.ExportStillValid(daily), "daily usage includes all matching local accounts");
+        Publish(named, other);
+        check(!app.ExportStillValid(daily), "a withdrawal invalidates the original detail even before repaint");
+        Publish(named, blank, other);
+
+        app.page = 8;
+        app.reportMode = 1;
+        app.ReportsToolbar();
+        app.ReportsView();
+        var original = app.PrepareReportExport() ?? throw new InvalidDataException("Expected a model report");
+        check(app.reportViewRows.Sum(g => g.Totals.Calls) == 3 && app.ExportStillValid(original),
+            "unchanged report passes both checks");
+        Publish(named);
+        check(app.ReportRows().Count == 1 && app.reportRevision == original.Revision &&
+            app.PrepareReportExport() == null && !app.ExportStillValid(original),
+            "a newer cache cannot re-stamp the visible report before click or during save");
+        app.ReportsView();
+        var refreshed = app.PrepareReportExport() ?? throw new InvalidDataException("Expected a refreshed report");
+        check(app.reportViewRows.Sum(g => g.Totals.Calls) == 1 && app.ExportStillValid(refreshed),
+            "redrawn report uses the new source revision");
+        app.reportDimension = 1;
+        check(!app.ExportStillValid(refreshed), "grouping changed during save");
+        app.reportDimension = 0;
+        app.connectionEpoch++;
+        check(app.PrepareReportExport() == null, "connection changed before click");
+        app.reportMode = 2;
+        app.ReportsView();
+        var month = app.PrepareReportExport() ?? throw new InvalidDataException("Expected a monthly report");
+        var key = app.displayedReportMonth!.Month;
+        check(app.ExportStillValid(month), "unchanged monthly report");
+        app.selectedReportMonth = "2000-01";
+        check(!app.ExportStillValid(month), "monthly selection changed during save");
+        app.selectedReportMonth = null;
+        app.prefs.MonthlySpend[key] = 25;
+        check(!app.ExportStillValid(month), "monthly fee changed during save");
+        app.prefs.MonthlySpend.Clear();
+        Publish(named, blank);
+        check(app.PrepareReportExport() == null && !app.ExportStillValid(month), "new scan invalidates a displayed month");
+
+        app.page = 6;
+        app.accountFocus = app.accountId;
+        app.exportList = journal.Collect(window, now);
+        var unique = Detail();
+        check(app.ExportStillValid(unique), "unique owner before conflicting plan appears");
+        app.accounts.Observe("third", window with
+        {
+            Plan = "plus"
+        });
+        check(!app.ExportStillValid(unique), "unlabeled request cannot choose between two account plans");
+
+        var right = window with
+        {
+            Reset = window.Reset + 40,
+            Stamp = now - 12
+        };
+        var middle = window with
+        {
+            Reset = window.Reset + 20,
+            Stamp = now - 3
+        };
+        var b = Record("B", right);
+        var x = Record("X", middle);
+        var ledgerFile = Path.Combine(root, "ledger.json");
+        app.accounts = AccountLedger.Load(ledgerFile);
+        var ownerA = app.accountId = app.accounts.Observe("A", window);
+        var ownerB = app.accounts.Observe("B", right);
+        void CheckBridge(Journal book)
+        {
+            app.book = book;
+            app.RebindWindows(now);
+            var disputed = book.Capture(now).Rows.Single(r => r.Id == Json.Hash("X"));
+            var periods = app.accounts.Periods(book.Windows(now), now);
+            foreach (int owner in new[] { ownerA, ownerB })
+            {
+                app.accountFocus = owner;
+                var rows = app.AccountRows(periods.Where(p => p.Owner?.Id == owner), 0, now);
+                check(!rows.Contains(disputed), "neither account displays the ambiguous request");
+                app.exportList = new() { disputed };
+                check(!app.ExportStillValid(Detail()), "neither account can export a stale ambiguous request");
+            }
+        }
+        foreach (var extra in new[] { window, right, middle })
+        {
+            var entries = new[] { named, b, x, Record("extra", extra) };
+            Publish(entries);
+            CheckBridge(journal);
+            Publish(entries.Reverse().ToArray());
+            CheckBridge(journal);
+        }
+        using (var reopened = new Journal(root, cache))
+        {
+            reopened.Scan(now);
+            app.accounts = AccountLedger.Load(ledgerFile);
+            CheckBridge(reopened);
+        }
+        app.book = journal;
+        app.accountFocus = ownerA;
+        Publish(named, b);
+        app.exportList = journal.Collect(window, now);
+        check(app.exportList.Count == 1 && app.ExportStillValid(Detail()), "removing the ambiguous reading restores export");
+
+        var trail = Path.Combine(root, "trail.json");
+        var generation = app.accounts.Generation;
+        var archive = MeterArchive.Open(trail, generation);
+        check(!archive.Loaded && !archive.Failed, "absent quota history has no evidence of coverage");
+        archive.Observe(ownerA, window);
+        check(archive.Loaded && MeterArchive.Open(trail, generation).Loaded, "saved and reopened quota history");
+        using (File.Open(trail, FileMode.Open, FileAccess.Read, FileShare.None))
+            check(MeterArchive.Open(trail, generation) is { Failed: true, Loaded: false }, "locked history cannot authorize withdrawals");
     }
 }

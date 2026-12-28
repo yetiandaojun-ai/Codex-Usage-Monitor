@@ -38,7 +38,7 @@ internal static class MonitorRules
     internal static List<Limit> Windows(Limit? main, IEnumerable<Limit> additional, long now)
     {
         var result = new List<Limit>(2);
-        if (main == null)
+        if (main == null || main.Stamp > now)
             return result;
         if (main.Reset > now)
             result.Add(main);
@@ -54,9 +54,9 @@ internal static class MonitorRules
     // A snapshot without the account API is never assumed to belong to the logged-in user.
     internal static Limit? Resolve(Limit? server, Limit? log, long now)
     {
-        if (server == null || server.Reset <= now)
+        if (server == null || server.Reset <= now || server.Stamp > now)
             return null;
-        if (log != null && server.Same(log) && log.Stamp > server.Stamp && log.Plan != "" && log.Reset > now)
+        if (log != null && AccountLedger.Same(server, log) && log.Stamp > server.Stamp && log.Stamp <= now && log.Plan != "" && log.Reset > now)
             return log with
             {
                 Cards = server.Cards,
@@ -95,7 +95,7 @@ public partial class Dashboard
     bool syncComplete, forceScan;
 
     long pendingVolume;
-    bool fallback => live == null || live.Reset <= Now || offline;
+    bool fallback => live == null || live.Reset <= Now || live.Stamp > Now || offline;
     bool disconnected => picked == null && Active() == null;
     bool waitingLive => !syncComplete && getting;
     string pendingText => unknown == 0 ? T("没有待确认的请求", "No pending requests") : T($"{N(unknown)} 笔 · {Num(pendingVolume)} Token 暂未计入", $"{N(unknown)} pending · {Num(pendingVolume)} tokens excluded");
@@ -104,7 +104,7 @@ public partial class Dashboard
     void CheckWarnings()
     {
         var q = Active();
-        if (IsSample || q == null || accountId <= 0 || accountOverlap || fallback || tray == null || Now < nextNotifyTry || !ready)
+        if (IsSample || q == null || accountId <= 0 || accountOverlap || refreshPending || HasReadIssue || fallback || tray == null || Now < nextNotifyTry || !ready)
             return;
         var currentDay = prefs.DailyBudget > 0 ? ConfirmedToday() : null;
         var today = currentDay?.Cash ?? 0;
@@ -189,7 +189,7 @@ public partial class Dashboard
         string details = string.Join(" · ", ActiveLimits().OrderBy(x => x.Left).Select(x => MonitorRules.WindowLabel(x) +
             (x.Left <= 0 ? T($" 限用至 {DateLabel(x.Reset)}", $" blocked until {DateLabel(x.Reset)}") :
                 T($" 剩余 {x.Left:0.#}%", $" {x.Left:0.#}% left"))));
-        string total = accountOverlap ? T("周期归属冲突", "Cycle conflict") :
+        string total = refreshPending ? PendingForecast.Title : accountOverlap ? T("周期归属冲突", "Cycle conflict") :
             T($"本轮 {Num(currentSum.All)} Token   {Cash(currentSum)}", $"Cycle {Num(currentSum.All)} tokens   {Cash(currentSum)}");
         tray.Text = TrayCaption($"Codex{state} · {details}\n{ActiveAccountLabel()} · {q.Title} · {total}");
     }
@@ -201,7 +201,7 @@ public partial class Dashboard
         var q = Active();
         if (refresh || (currentForRows != null || q != null) && (currentForRows?.Same(q) != true || currentForRows?.Reset != q?.Reset))
         {
-            currentRows = q != null && ready && !accountOverlap ? book.Collect(q, Now) : new();
+            currentRows = q != null && ready && !AwaitingPrimary && !accountOverlap ? book.Collect(q, Now) : new();
             currentSum = Totals.Sum(currentRows, tariff, Now, 0);
             currentForRows = q;
         }

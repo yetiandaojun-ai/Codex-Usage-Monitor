@@ -124,7 +124,7 @@ static class Paths
 
             string input = File.ReadAllText(Staged(Settings));
             using var json = JsonDocument.Parse(input);
-            var p = Preferences.Read(Staged(Settings));
+            var p = Preferences.ReadLegacy(Staged(Settings));
             var ledger = AccountLedger.Load(Staged(Accounts));
             var archive = MeterArchive.Open(Staged(Trail));
             bool MissingOwner(int account) => account <= 0 || ledger.Find(account) == null;

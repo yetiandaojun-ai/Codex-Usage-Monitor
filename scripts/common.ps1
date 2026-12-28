@@ -13,9 +13,13 @@ if (-not $IsWindows -or -not [Environment]::Is64BitOperatingSystem) {
 
 function Invoke-MonitorDotNet {
     param([Parameter(Mandatory)][string[]] $Arguments)
+    # Global properties apply before SDK imports, including restore and nested WPF builds.
+    # Ignore automatic MSBuild response files from the checkout's ancestors as well.
+    $isolation = @('-noAutoResponse', '-p:ImportDirectoryBuildProps=false',
+        '-p:ImportDirectoryBuildTargets=false', '-p:ImportDirectoryPackagesProps=false')
     Push-Location -LiteralPath $repo
     try {
-        & dotnet @Arguments
+        & dotnet @Arguments @isolation
         if ($LASTEXITCODE -ne 0) { throw "dotnet $($Arguments[0]) exited with code $LASTEXITCODE" }
     } finally {
         Pop-Location
@@ -31,6 +35,8 @@ function Restore-Monitor {
         # Use only already cached locked packages. No fallback to a configured feed.
         Write-Warning 'Offline restore: advisory data is not checked. CI must run the online audit.'
         $Properties += @('--source', (New-MonitorRun 'empty-feed'), '-p:NuGetAudit=false')
+    } else {
+        $Properties += '-p:NuGetAudit=true'
     }
     Invoke-MonitorDotNet (@('restore', $project, '--locked-mode', '--runtime', $rid, '-p:Configuration=Release') + $Properties)
 }
@@ -44,7 +50,17 @@ function Get-MonitorVersion {
 
 function Get-MonitorCompileArguments {
     param([string] $Result)
-    @('-getItem:Compile', '-getProperty:NETCoreSdkVersion,Version', "-getResultOutputFile:$Result")
+    @('-getItem:Compile',
+        '-getProperty:NETCoreSdkVersion,Version,Company,ImportDirectoryBuildProps,ImportDirectoryBuildTargets,ImportDirectoryPackagesProps',
+        "-getResultOutputFile:$Result")
+}
+
+function Assert-MonitorCompany {
+    param([string] $Company)
+    $xml = [xml][IO.File]::ReadAllText($project)
+    if ($Company -cne $xml.SelectSingleNode('/Project/PropertyGroup/Authors').InnerText) {
+        throw 'Unexpected company metadata. Check for external build inputs.'
+    }
 }
 
 function Assert-MonitorCompile {
@@ -61,6 +77,10 @@ function Assert-MonitorCompile {
         $data.Properties.NETCoreSdkVersion -cne $sdk.version -or $data.Properties.Version -cne (Get-MonitorVersion)) {
         throw 'MSBuild did not use the pinned SDK and project version.'
     }
+    foreach ($property in 'ImportDirectoryBuildProps','ImportDirectoryBuildTargets','ImportDirectoryPackagesProps') {
+        if ($data.Properties.$property -ne 'false') { throw "Unexpected MSBuild import setting: $property" }
+    }
+    Assert-MonitorCompany $data.Properties.Company
     $expected = @($Files | Where-Object { $_ -match '^(src|tests)/.+\.cs$' })
     $actual = @(foreach ($item in $data.Items.Compile) {
         $path = [IO.Path]::GetRelativePath($repo, $item.FullPath).Replace('\','/')
@@ -91,6 +111,7 @@ function Invoke-MonitorTest {
         [switch] $IncludePreview
     )
     if (-not [IO.File]::Exists($Exe)) { throw "Executable not found: $Exe. Run scripts/build.ps1 first." }
+    Assert-MonitorCompany ([Diagnostics.FileVersionInfo]::GetVersionInfo($Exe).CompanyName)
     $null = [IO.Directory]::CreateDirectory($OutputDirectory)
     $modes = @('verify')
     if ($IncludePreview) { $modes += 'preview' }

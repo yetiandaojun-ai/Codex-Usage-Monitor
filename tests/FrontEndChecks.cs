@@ -90,6 +90,12 @@ public partial class Dashboard
             Expect(!snapshot.IsCurrent && snapshot.Effective == exhausted && snapshot.TokensLeft == 0 &&
                 firstSum.Tokens == nextSum.Tokens && firstSum.Value == nextSum.Value, "offline status cannot manufacture remaining tokens or value");
             checks.Add($"Tokens online={firstSum.Tokens} offline={nextSum.Tokens}");
+            OpenMeasurement();
+            await shot("-feedback");
+            Expect(actionBar?.IsVisible == true && actionText?.Text == notice && !string.IsNullOrWhiteSpace(notice) &&
+                statusMsg!.Text.Contains(T("同步失败", "Sync failed")) && actionText!.Text != statusMsg.Text,
+                "operation result and persistent offline warning are simultaneously visible");
+            noticeUntil = 0;
             offline = false;
             FocusAccount(null);
             Go(4);
@@ -106,7 +112,7 @@ public partial class Dashboard
             offline = false;
             Go(0);
             await shot("-limits-before");
-            nextPoll = Now + 600;
+            nextPoll = SyncClock + 600;
             var oldReply = new TaskCompletionSource<(Limit, string?, List<Limit>)>(TaskCreationOptions.RunContinuationsAsynchronously);
             sample.PendingRead = oldReply.Task;
             var pending = Poll();
@@ -120,9 +126,15 @@ public partial class Dashboard
             nextPoll = 123;
             ExpireQuota(exhausted.Reset);
             Expect(nextPoll == 123, "expiry handled once");
+            sample.PendingRead = Task.FromException<(Limit, string?, List<Limit>)>(new TimeoutException("sample timeout"));
+            await Poll();
+            Expect(offline && refreshPending && nextPoll > SyncClock && !getting &&
+                ResourceSlots().Single(s => s.Person.Id == id) is { RefreshPending: true, IsCurrent: false, SignedIn: false, TokensLeft: null, ValueLeft: null },
+                "a timeout after reset cannot promote a weekly balance or restart forecasts");
+            await shot("-reset-offline");
             sample.PendingRead = null;
             await Poll();
-            Expect(!refreshPending && !offline && nextPoll > Now && ActiveLimits().Count == 1, "next successful poll resumes normal cadence");
+            Expect(!refreshPending && !offline && nextPoll > SyncClock && ActiveLimits().Count == 1, "next successful poll resumes normal cadence");
             var ticket = PrepareExport() ?? throw new InvalidDataException("Expected a valid original range");
             sample.PendingRead = Task.FromException<(Limit, string?, List<Limit>)>(new QuotaIdentityChangedException());
             await Poll();
@@ -165,6 +177,12 @@ public partial class Dashboard
             Expect(lowQuotaPicker?.IsEnabled == false && budgetBox?.IsEnabled == false &&
                    startMiniToggle?.IsEnabled == false && prefs.LowLimit == 10, "local-only alerts are paused without clearing preferences");
             await shot("-history-alerts");
+            sample.LocalOnly = false;
+            ApplyApprovedMode();
+            Expect(measureButton != null && System.Windows.Automation.AutomationProperties.GetName(measureButton)
+                .Contains(MeasurementText) && !HistoryOnly, "first connection rebinds the sidebar before any page change");
+            CheckPairedScan(path);
+            checks.Add("PASS paired journal updates the verified short window and raises only one low-window alert");
             File.WriteAllLines(path + ".frontend.txt", checks);
         }
         finally
@@ -198,5 +216,100 @@ public partial class Dashboard
             Sidebar();
             Render(true);
         }
+    }
+
+    static void CheckPairedScan(string prefix)
+    {
+        if (Paths.LocalEnabled)
+            throw new InvalidOperationException("Synthetic test only");
+        var test = new Dashboard(prefix + "-synthetic");
+        long now = Now;
+        var main = new Limit(now + 86400, 10080, 57, "pro", now - 20);
+        var cap = new Limit(now + 3600, 300, 75, "pro", now - 20);
+        var root = System.IO.Path.GetFullPath(prefix + "-windows");
+        var log = System.IO.Path.Combine(Directory.CreateDirectory(System.IO.Path.Combine(root, "sessions")).FullName, "paired.jsonl");
+        string Line(long t, long reset, double used) => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            timestamp = DateTimeOffset.FromUnixTimeSeconds(t),
+            type = "event_msg",
+            payload = new
+            {
+                type = "token_count",
+                rate_limits = new
+                {
+                    limit_id = "codex",
+                    plan_type = main.Plan,
+                    primary = new
+                    {
+                        window_minutes = 300,
+                        resets_at = reset,
+                        used_percent = used
+                    },
+                    secondary = new
+                    {
+                        window_minutes = 10080,
+                        resets_at = main.Reset,
+                        used_percent = 58
+                    }
+                }
+            }
+        }) + "\n";
+        File.WriteAllText(log, Line(now - 2, cap.Reset, 100));
+        using var journal = new Journal(root, System.IO.Path.Combine(root, "index"));
+        test.book = journal;
+        test.prefs.LowLimit = 10;
+        test.SetActiveQuota(main, "sample-paired", new() { main, cap });
+        journal.Scan(now);
+        test.latest = journal.LocalLimit;
+        test.RebindWindows(now);
+        var limits = test.ActiveLimits();
+        StateTests.Check(limits.Count == 2 && limits[0].Left == 42 && limits[1].Left == 0 &&
+            MonitorRules.Pending(test.prefs, limits, 0, DateTime.Today, test.accountId).Single().Window.Minutes == 300 &&
+            test.accounts.SavedLimits(test.accountId, main, now).Single().Left == 0, "paired live + journal reading and saved limit");
+        File.AppendAllText(log, Line(now - 1, cap.Reset + 300, 5));
+        test.nextPoll = SyncClock + 500;
+        journal.Scan(now);
+        test.RebindWindows(now);
+        StateTests.Check(test.nextPoll == 0 && test.ActiveLimits()[1].Left == 0,
+            "a different secondary reset requires server confirmation");
+        var currentCap = cap with
+        {
+            Stamp = now,
+            Used = 100
+        };
+        test.SetActiveQuota(currentCap, "sample-paired", new() { currentCap });
+        StateTests.Check(test.ActiveLimits().Count == 2 && test.ActiveLimits().Any(l => l.Minutes == main.Minutes),
+            "primary-only reply retains the unexpired weekly link");
+        test.SetActiveQuota(main with
+        {
+            Stamp = now
+        }, "sample-paired");
+        StateTests.Check(test.ActiveLimits().Single(l => l.Minutes == cap.Minutes).Left == 0,
+            "alternating partial replies must not drop the exhausted constraint");
+
+        var prior = main with
+        {
+            Reset = now - 1,
+            Stamp = now - 60
+        };
+        var savedCap = cap with
+        {
+            Stamp = prior.Stamp,
+            Used = 100
+        };
+        var fresh = new Dashboard(prefix + "-expiry") { book = journal };
+        fresh.SetActiveQuota(prior, "expiry", new() { prior, savedCap });
+        int priorLinks = fresh.accounts.Links.Count, priorReads = fresh.archive.Reads.Count;
+        fresh.ExpireQuota(now);
+        StateTests.Check(fresh.AwaitingPrimary && fresh.accounts.Links.Count == priorLinks &&
+            fresh.archive.Reads.Count == priorReads && fresh.ActiveLimits().Single().Left == 0,
+            "a short cap survives a primary rollover without being recorded as a server poll");
+        fresh.SetActiveQuota(main with
+        {
+            Stamp = now
+        }, "expiry");
+        StateTests.Check(fresh.ActiveLimits().Single(l => l.Minutes == cap.Minutes).Left == 0 &&
+            !fresh.accounts.Links.Any(l => l.Snapshot.Minutes == cap.Minutes),
+            "a weekly-only refresh cannot clear the still-valid short cap");
     }
 }

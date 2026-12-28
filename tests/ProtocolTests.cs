@@ -9,7 +9,7 @@ namespace UsageDesk;
 
 internal static class ProtocolTests
 {
-    sealed class Channel : Quota.IChannel
+    internal sealed class Channel : Quota.IChannel
     {
         public TextReader Output
         {
@@ -27,6 +27,10 @@ internal static class ProtocolTests
         {
             get; private set;
         }
+        internal Action? OnDispose
+        {
+            get; init;
+        }
 
         public Channel(string script = "", TextReader? output = null, TextWriter? input = null)
         {
@@ -37,6 +41,7 @@ internal static class ProtocolTests
         public void Abort() => Aborted = true;
         public void Dispose()
         {
+            OnDispose?.Invoke();
             Closed = true;
             Output.Dispose();
             Input.Dispose();
@@ -201,5 +206,29 @@ internal static class ProtocolTests
         Check(cancelled.Input.ToString() == "", "no write after cancellation");
         foreach (var blocked in new[] { new Channel(output: new StalledReader()), new Channel(input: new StalledWriter()) })
             Fails<OperationCanceledException>(Quota.Run(blocked, default, salt, TimeSpan.FromMilliseconds(40)), blocked, "pipe timeout");
+
+        // A successful response may arrive while the child still ignores EOF.
+        using var disposing = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var exit = new CancellationTokenSource();
+        var linger = new Channel(script)
+        {
+            OnDispose = () =>
+            {
+                disposing.Set();
+                Check(release.Wait(5000), "release blocked cleanup");
+            }
+        };
+        var cleanup = Task.Run(() => Quota.Run(linger, exit.Token, salt, Timeout.InfiniteTimeSpan));
+        try
+        {
+            Check(disposing.Wait(4000), "reached cleanup");
+            exit.Cancel();
+            Check(linger.Aborted && !cleanup.IsCompleted, "abort remains registered until channel close");
+        }
+        finally { release.Set(); }
+        cleanup.WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+        Check(linger.Closed, "cleanup after cancellation");
+        Dashboard.CheckQuotaRuntime(init + Identity(3, a) + legacy + Identity(4, a));
     }
 }

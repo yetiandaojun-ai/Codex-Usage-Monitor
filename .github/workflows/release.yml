@@ -51,30 +51,26 @@ jobs:
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $manifest = @(Get-Content -LiteralPath 'artifacts/release/SHA256SUMS')
-          if ($manifest.Count -ne 3) { throw 'Expected three distribution hashes.' }
-          foreach ($flavor in 'source', 'win-x64-portable', 'win-x64-lite') {
-            $name = "CodexUsageMonitor-$env:PACKAGE_VERSION-$flavor.zip"
-            $hash = (Get-FileHash -LiteralPath "artifacts/release/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($manifest -cnotcontains "$hash  $name") { throw "Cannot validate $name." }
-          }
+          . ./scripts/common.ps1
+          . ./scripts/release-assets.ps1
+          Assert-MonitorRelease -Directory "artifacts/release/v$env:PACKAGE_VERSION" -Version $env:PACKAGE_VERSION
       - name: Rebuild the verified ZIP offline from the warmed package cache
         shell: pwsh
         env:
           CODEX_HOME: ${{ runner.temp }}/codex-empty
         run: |
           $source = Join-Path $env:RUNNER_TEMP 'source-check'
-          Expand-Archive -LiteralPath 'artifacts/release/CodexUsageMonitor-${{ steps.version.outputs.version }}-source.zip' -DestinationPath $source
+          Expand-Archive -LiteralPath 'artifacts/release/v${{ steps.version.outputs.version }}/CodexUsageMonitor-${{ steps.version.outputs.version }}-source.zip' -DestinationPath $source
           & "$source/scripts/test.ps1" -Offline
       - name: Retain the verified archives as workflow artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: CodexUsageMonitor-${{ steps.version.outputs.version }}-win-x64
           path: |
-            artifacts/release/CodexUsageMonitor-${{ steps.version.outputs.version }}-source.zip
-            artifacts/release/CodexUsageMonitor-${{ steps.version.outputs.version }}-win-x64-portable.zip
-            artifacts/release/CodexUsageMonitor-${{ steps.version.outputs.version }}-win-x64-lite.zip
-            artifacts/release/SHA256SUMS
+            artifacts/release/v${{ steps.version.outputs.version }}/CodexUsageMonitor-${{ steps.version.outputs.version }}-source.zip
+            artifacts/release/v${{ steps.version.outputs.version }}/CodexUsageMonitor-${{ steps.version.outputs.version }}-win-x64-portable.zip
+            artifacts/release/v${{ steps.version.outputs.version }}/CodexUsageMonitor-${{ steps.version.outputs.version }}-win-x64-lite.zip
+            artifacts/release/v${{ steps.version.outputs.version }}/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
           compression-level: 0

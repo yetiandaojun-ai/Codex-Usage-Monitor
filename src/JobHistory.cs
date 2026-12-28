@@ -150,13 +150,18 @@ public partial class Dashboard
     }
     FrameworkElement JobComparison(JobResult a, JobResult? b)
     {
+        var clear = ActionButton(T("清空", "Clear"), () => { jobA = jobB = null; Render(true); });
+        if (JobBlocked(a) || b != null && JobBlocked(b))
+        {
+            var note = AccountNote(T("已保留所选任务，核验完成后自动恢复对比。", "Selection saved. Comparison resumes after verification."), Warm);
+            return PanelCard(Col("* a", note, Pad(clear, 8)), 13);
+        }
         if (b == null)
         {
             var msg = Col("a * a", Chip("A"), Pad(Tip(Txt(a.Meter.Title, 13.5, Ink, true), JobInfo(a)), 9, 0, 12),
                 Row(Txt(T("再选一项，比较两次计量", "Choose another task to compare"), 12.5, Sub), Pad(Tool("close", T("取消选择", "Deselect"), () => CompareJob(a.Meter.Id)), 12)));
             return PanelCard(msg, 13);
         }
-        var clear = ActionButton(T("清空", "Clear"), () => { jobA = jobB = null; Render(true); });
         var swap = Tool("swap", T("交换 A 和 B", "Swap A and B"), () => { (jobA, jobB) = (jobB, jobA); Render(false); });
         var head = Col("* a", Row(Txt(T("任务对比", "Task comparison"), 16, Ink, true), Pad(Chip("B − A", Purple, Tint), 10)), Row(swap, Pad(clear, 8)));
         const string spec = "1.62* .95* .93* .94* 1.05*";
@@ -214,7 +219,11 @@ public partial class Dashboard
         var main = Stack();
         if (prefs.Spot is { Running: true } m && (jobScope == 0 || accountId > 0 && m.Account == accountId))
             main.Children.Add(Pad(RunningJob(m), 0, 0, 0, 16));
-        JobResult? Lookup(string? id) => items.FirstOrDefault(j => j.Meter.Id == id && !JobBlocked(j));
+        // Preserve selections through batch rechecks. Only remove tasks
+        // that are missing, outside the selected scope or no longer valid.
+        long now = Now;
+        JobResult? Lookup(string? id) => items.FirstOrDefault(j => j.Meter.Id == id &&
+            (!ready || !accounts.IsAvailable || accounts.SaveFailed || !JobWindowConflict(j.Meter, now)));
         var a = Lookup(jobA);
         var b = Lookup(jobB);
         if (a == null)
@@ -259,7 +268,7 @@ public partial class Dashboard
                 () => CompareJob(item.Id), mark == "" ? T("加入任务对比", "Add to comparison") : T("移出任务对比", "Remove from comparison"), mark == "" ? Light : mark == "B" ? Aqua : Tint, 5, 5);
             compare.MinWidth = 72;
             compare.MinHeight = 31;
-            compare.IsEnabled = !blocked;
+            compare.IsEnabled = !blocked || mark != "";
             if (rowIndex++ > 0)
                 list.Children.Add(Divider());
             list.Children.Add(Col("* 96", open, Pad(Mid(End(compare)), 0, 0, 6)));
@@ -268,19 +277,15 @@ public partial class Dashboard
         main.Children.Add(Pad(AccountNote(T("点任务行查看详情、改名或导出。选择两项对比用量、时长与费用。计量包含所选账号在本机该周期内的所有会话和子代理。", "Select a task to view, rename or export it. Compare two tasks by duration, tokens and cost. Tracking includes all local sessions and subagents for that account and cycle.")), 2, 10, 2, 8));
         return main;
     }
-    readonly record struct JobExportState(JobVersion Version, int Account, long Login, Limit? Current, Tariff Prices);
-    JobExportState JobExportContext() => new(CurrentJobVersion, accountId, loginVersion, live, tariff);
+    readonly record struct JobExportState(JobVersion Version, int Account, long Login, long Epoch, Limit? Current, Tariff Prices);
+    JobExportState JobExportContext() => new(CurrentJobVersion, accountId, loginVersion, connectionEpoch, live, tariff);
     bool CheckJobExport(JobResult job, JobExportState expected, List<Entry> shown, out List<Entry> verified)
     {
         verified = new();
-        if (closing || !ready || reading || getting || offline || accountOverlap || accountId <= 0 ||
-            live == null || live.Reset <= Now || loginUnverified || loginChanged != 0 || source.LoginVersion() != loginVersion ||
-            JobExportContext() != expected || JobBlocked(job) || JobPending(job.Meter, Now) ||
+        if (!JobConnectionReady || JobExportContext() != expected || shown.Count == 0 ||
             prefs.Jobs.FirstOrDefault(j => j.Meter.Id == job.Meter.Id) != job)
             return false;
-        var fresh = JobEntries(job.Meter, Now);
-        if (fresh.Count == 0 || !shown.SequenceEqual(fresh) ||
-            JobNumbers.From(Totals.Sum(fresh, tariff, Now, 0)) != job.Values ||
+        if (!MatchJobRows(job, shown, out var fresh) ||
             JobExportContext() != expected || source.LoginVersion() != loginVersion)
             return false;
         verified = fresh;

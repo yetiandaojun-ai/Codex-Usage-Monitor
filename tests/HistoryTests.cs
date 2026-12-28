@@ -465,5 +465,327 @@ internal static class HistoryTests
             rewound.Collect(current, now + 60).SequenceEqual(captured.Rows) &&
             edited.Readings(now + 60).SequenceEqual(captured.Readings) && edited.Collect(current, now + 60).Count == 2,
             "a clock rollback restores expired rows in memory and across startup");
+
+        static void Pack(string path, string body)
+        {
+            using var dest = File.Create(path);
+            using var zip = new ZstdSharp.CompressionStream(dest);
+            zip.Write(Encoding.UTF8.GetBytes(body));
+        }
+
+        // R08. A large unfinished event survives a cache restore, then ends the
+        // pending batch when complete. An ordinary chat line never ends it.
+        {
+            string test = Path.Combine(root, "large-event");
+            string log = Path.Combine(Directory.CreateDirectory(Path.Combine(test, "sessions")).FullName, "stream.jsonl");
+            string index = Path.Combine(test, "cache");
+            string padding = new('x', 600000);
+            string boundaryLine = Meter(now, current).Replace("\"type\":\"token_count\"",
+                "\"extension\":\"" + padding + "\",\"type\":\"token_count\"");
+            string prefix = Record(now, "A") + Line("response_item", now, new
+            {
+                text = padding
+            });
+            string suffix = Add(now, "B", other);
+            File.WriteAllText(log, prefix + boundaryLine[..^80]);
+            using (var j = new Journal(test, index))
+            {
+                j.ScanUpdates(now);
+                Check(j.CountUnknown(now, now + 1) == 1 && j.Faults == 0, "large partial event is still pending");
+            }
+            using var warm = new Journal(test, index);
+            warm.ScanUpdates(now);
+            File.AppendAllText(log, boundaryLine[^80..] + suffix);
+            warm.ScanUpdates(now + 31);
+            Check(warm.Collect(current, now).Single().Id == Json.Hash("A") &&
+                warm.Collect(other, now).Single().Id == Json.Hash("B") && warm.Faults == 0, "large event finishes after restart");
+            Pack(log + ".zst", prefix + boundaryLine + suffix);
+            File.Delete(log);
+            warm.Scan(now + 32);
+            Check(warm.Collect(current, now).Count == 1 && warm.Collect(other, now).Count == 1 && warm.Faults == 0,
+                "compressed large event keeps both meters");
+            Pack(log + ".zst", prefix + "{\"type\":\"event_msg\",\"payload\":{\"data\":!,\"type\":\"token_count\"}}\n" + suffix);
+            warm.Scan(now + 33);
+            Check(warm.Faults == 1 && warm.CountUnknown(now, now + 1) == 1 &&
+                warm.Collect(other, now).Single().Id == Json.Hash("B"), "damaged marker cannot bridge two accounts");
+        }
+
+        // R12. File order, mirror count and missing meters do not settle a
+        // disagreement. Even an equal total can hide conflicting cache counts.
+        foreach (bool reverse in new[] { false, true })
+        {
+            string test = Path.Combine(root, "counters-" + reverse);
+            string a = Path.Combine(Directory.CreateDirectory(Path.Combine(test, "sessions")).FullName, "a.jsonl");
+            string b = Path.Combine(Path.GetDirectoryName(a)!, "b.jsonl");
+            string mirror = Path.Combine(Directory.CreateDirectory(Path.Combine(test, "archived_sessions")).FullName, "b.jsonl.zst");
+            string index = Path.Combine(test, "cache");
+            var named = Add(now, "disputed", current);
+            var mismatch = named.Replace("\"input_tokens\":566", "\"input_tokens\":666")
+                .Replace("\"total_tokens\":586", "\"total_tokens\":686");
+            var agreed = Add(now - 2, "agreed", current);
+            File.WriteAllText(a, agreed + (reverse ? mismatch : named));
+            File.WriteAllText(b, reverse ? named : mismatch);
+            void Disputed(Journal j)
+            {
+                Check(j.Capture(now).Rows.Single().Id == Json.Hash("agreed") && j.CounterConflicts == 1 &&
+                    j.CountUnknown(now, now + 1) == 1 && j.UnknownTokens(now, now + 1) == 0 && j.Faults == 0,
+                    "a disputed amount is isolated once, never charged");
+            }
+            using var j = new Journal(test, index);
+            j.ScanUpdates(now);
+            Disputed(j);
+            Pack(mirror, mismatch);
+            j.Scan(now);
+            Disputed(j);
+            using (var warm = new Journal(test, index))
+            {
+                warm.ScanUpdates(now);
+                Disputed(warm);
+            }
+            File.Delete(mirror);
+            File.WriteAllText(a, agreed + named);
+            File.WriteAllText(b, Record(now, "disputed").Replace("\"cached_input_tokens\":520", "\"cached_input_tokens\":510"));
+            j.Scan(now);
+            Disputed(j);
+            File.WriteAllText(b, Add(now, "disputed", current with
+            {
+                Plan = ""
+            }));
+            j.Scan(now);
+            Check(j.CounterConflicts == 0 && j.CountUnknown(now, now + 1) == 0 &&
+                j.Collect(current, now).Count == 2 && j.Collect(current, now).All(r => r.Meter?.Plan == "pro"),
+                "matching counters and a named meter restore attribution");
+        }
+
+        // R14 / R10. Malformed optional metadata affects only labels and pricing.
+        foreach (bool zipped in new[] { false, true })
+        {
+            string test = Path.Combine(root, "labels-" + zipped);
+            string dirName = Directory.CreateDirectory(Path.Combine(test, "sessions")).FullName;
+            string index = Path.Combine(test, "cache");
+            string body = "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"bad\\uD800\"}}\n" +
+                Line("turn_context", now - 60 * 86400, new
+                {
+                    service_tier = false
+                }) +
+                Record(now, "priced").Replace("\"usage\":", "\"service_tier\":\"standard\",\"usage\":") +
+                Meter(now, current) + Add(now, "unpriced", current);
+            if (zipped)
+                Pack(Path.Combine(dirName, "bad.jsonl.zst"), body);
+            else
+                File.WriteAllText(Path.Combine(dirName, "bad.jsonl"), body);
+            void VerifyLabels(Journal j)
+            {
+                var rows = j.Capture(now).Rows;
+                Check(rows.Count == 2 && rows.All(r => r.Project.Length == 0) && rows.Count(r => r.Tier == "standard") == 1 &&
+                    rows.Count(r => r.Tier == "unknown") == 1 && j.PricingWarnings == 1 && j.Faults == 0,
+                    "optional metadata and stale pricing cannot discard valid usage or block monthly updates");
+            }
+            using (var j = new Journal(test, index))
+            {
+                j.ScanUpdates(now);
+                VerifyLabels(j);
+            }
+            using var warm = new Journal(test, index);
+            warm.ScanUpdates(now);
+            VerifyLabels(warm);
+            warm.Scan(now);
+            VerifyLabels(warm);
+            File.WriteAllText(Path.Combine(dirName, "fault.jsonl"), Record(now, "broken").Replace("\"total_tokens\":586", "\"total_tokens\":1"));
+            warm.Scan(now);
+            Check(warm.Faults == 1 && warm.PricingWarnings == 1, "pricing diagnostics never mask real counter errors");
+
+            var longHeader = Meta().Replace("\"cwd\":", "\"extension\":\"" + new string('x', 540000) + "\",\"cwd\":");
+            string labeled = longHeader + Add(now, "labeled", current);
+            if (zipped)
+                Pack(Path.Combine(dirName, "long.jsonl.zst"), labeled);
+            else
+                File.WriteAllText(Path.Combine(dirName, "long.jsonl"), labeled);
+            warm.Scan(now);
+            using var restored = new Journal(test, index);
+            restored.ScanUpdates(now);
+            Check(restored.Capture(now).Rows.Single(r => r.Id == Json.Hash("labeled")).Project == folder,
+                "a long metadata header restores the same project without persisting its name");
+        }
+
+        // R06. Distinguish an absent source, an empty directory, a broken
+        // compressed archive and a complete, explicitly empty zstd frame.
+        {
+            string test = Path.Combine(root, "coverage");
+            string log = Path.Combine(Directory.CreateDirectory(Path.Combine(test, "sessions")).FullName, "main.jsonl");
+            string index = Path.Combine(test, "cache");
+            using var j = new Journal(test, index);
+            Check(j.Scan(now) && j.Capture(now) is { Roots: 1, ActiveRoots: 0, Revision: > 0, Faults: 0 },
+                "an optional archive is not required");
+            File.WriteAllText(log, Meter(now, current));
+            var packed = Path.Combine(Directory.CreateDirectory(Path.Combine(test, "archived_sessions")).FullName, "archive.jsonl.zst");
+            Pack(packed, Add(now, "one", current));
+            j.Scan(now);
+            Check(j.Capture(now) is { Roots: 3, ActiveRoots: 3, Faults: 0 }, "readings alone count as a source");
+            File.WriteAllBytes(packed, Array.Empty<byte>());
+            j.ScanUpdates(now + 30);
+            Check(j.Faults == 1 && j.Capture(now + 30).Rows.Count == 1, "zero bytes preserve the previous valid segment");
+            using var warm = new Journal(test, index);
+            warm.ScanUpdates(now + 30);
+            Check(warm.Faults == 1, "zero bytes cannot validate a previous cache");
+            using (var compressor = new ZstdSharp.Compressor())
+                File.WriteAllBytes(packed, compressor.Wrap(Array.Empty<byte>()).ToArray());
+            warm.Scan(now + 31);
+            Check(warm.Capture(now + 31) is { Roots: 3, ActiveRoots: 1, Faults: 0, Rows.Count: 0 },
+                "explicit empty frame confirms a withdrawal");
+        }
+
+        // R06. Losing either source must not re-verify a stopped task with
+        // zero usage. A restart only needs the source marker, never stale rows.
+        foreach (int missing in new[] { 1, 2, 3 })
+        {
+            string test = Path.Combine(root, "disconnect-" + missing);
+            string index = Path.Combine(test, "cache");
+            string active = Directory.CreateDirectory(Path.Combine(test, "sessions")).FullName;
+            string packed = Directory.CreateDirectory(Path.Combine(test, "archived_sessions")).FullName;
+            File.WriteAllText(Path.Combine(active, "active.jsonl"), Add(now - 2, "active", current));
+            Pack(Path.Combine(packed, "saved.jsonl.zst"), Add(now - 1, "saved", current));
+            using var j = new Journal(test, index);
+            j.Scan(now);
+            var successful = j.Capture(now);
+            Check(successful is { ActiveRoots: 3, Rows.Count: 2, Faults: 0 }, "both sources contributed to the task");
+            if ((missing & 1) != 0)
+                Directory.Move(active, Path.Combine(test, "offline-active"));
+            if ((missing & 2) != 0)
+                Directory.Move(packed, Path.Combine(test, "offline-saved"));
+            Check(j.Scan(now + 1) && j.MissingRoots == missing && j.Faults > 0 && j.ScannedAt == now &&
+                j.Revision > successful.Revision && j.Capture(now + 1).Rows.SequenceEqual(successful.Rows) &&
+                j.Readings(now + 1).SequenceEqual(successful.Readings), "missing directory preserves the last accepted scan");
+            long failed = j.Revision;
+            Check(!j.Scan(now + 2) && j.Revision == failed && j.Faults > 0 && j.ScannedAt == now,
+                "a repeated failed scan cannot advance task verification");
+            using (var restart = new Journal(test, index))
+            {
+                restart.ScanUpdates(now + 3);
+                Check(restart.MissingRoots == missing && restart.Capture(now + 3).Faults > 0 && restart.ScannedAt == 0,
+                    "cached source coverage protects stopped tasks after restart");
+            }
+            Directory.CreateDirectory(active);
+            Directory.CreateDirectory(packed);
+            int remaining = missing == 3 ? 0 : 1;
+            Check(j.Scan(now + 4) && j.MissingRoots == 0 && j.Faults == 0 && j.ScannedAt == now + 4 &&
+                j.Capture(now + 4).Rows.Count == remaining, "readable empty directories permit a verified withdrawal");
+            if ((missing & 1) != 0)
+                Directory.Delete(active);
+            if ((missing & 2) != 0)
+                Directory.Delete(packed);
+            using var cleared = new Journal(test, index);
+            cleared.Scan(now + 5);
+            Check(cleared.Faults == 0 && cleared.ScannedAt == now + 5 && cleared.Capture(now + 5).Rows.Count == remaining,
+                "a verified withdrawal clears the corresponding obligation across restart");
+        }
+        {
+            string test = Path.Combine(root, "expired-coverage");
+            string index = Path.Combine(test, "cache");
+            string active = Directory.CreateDirectory(Path.Combine(test, "sessions")).FullName;
+            File.WriteAllText(Path.Combine(active, "last.jsonl"), Meter(oldest.Stamp, oldest));
+            using (var j = new Journal(test, index))
+                j.Scan(now);
+            Directory.Move(active, Path.Combine(test, "detached"));
+            using var restart = new Journal(test + Path.DirectorySeparatorChar, index);
+            long cutoff = oldest.Stamp + Journal.HistorySeconds;
+            restart.Scan(cutoff);
+            Check(restart.MissingRoots == 1 && restart.Faults > 0 && restart.ScannedAt == 0,
+                "even a quota-only observation protects its source through the last retained second");
+            restart.ScanUpdates(cutoff + 1);
+            Check(restart.MissingRoots == 0 && restart.Faults == 0 && restart.ScannedAt == cutoff + 1,
+                "expired evidence does not require a directory forever");
+        }
+
+        // R06. Old timestamps say nothing about an imported archive's contents.
+        // Simulate a cleared cache and confirm an unchanged incremental poll does
+        // not reopen the packed stream, even if an exclusive lock has been taken.
+        {
+            string test = Path.Combine(root, "imported");
+            string packed = Path.Combine(Directory.CreateDirectory(Path.Combine(test, "archived_sessions")).FullName, "import.jsonl.zst");
+            Pack(packed, Meta() + Add(now, "import", current));
+            var preserved = DateTimeOffset.FromUnixTimeSeconds(now - 80 * 86400).UtcDateTime;
+            File.SetCreationTimeUtc(packed, preserved);
+            File.SetLastWriteTimeUtc(packed, preserved);
+            foreach (var index in new[] { "index", "index", "rebuilt" })
+            {
+                using var j = new Journal(test, Path.Combine(test, index));
+                j.ScanUpdates(now);
+                Check(j.Capture(now) is { Roots: 2, ActiveRoots: 2, Faults: 0, Rows.Count: 1 } &&
+                    j.Collect(current, now).Single().Project == folder, "old filesystem timestamps cannot hide a recent session");
+                using var locked = File.Open(packed, FileMode.Open, FileAccess.Read, FileShare.None);
+                Check(!j.ScanUpdates(now + 31) && j.Faults == 0, "unchanged archives avoid incremental decompression");
+            }
+        }
+
+        // R16 / R17. Only the actual group can name a previously anonymous
+        // request. A secondary limit is a companion, not another billable period.
+        {
+            string test = Path.Combine(root, "paired");
+            string log = Path.Combine(Directory.CreateDirectory(Path.Combine(test, "sessions")).FullName, "main.jsonl");
+            string index = Path.Combine(test, "cache");
+            string Both(int shortUsed) => Line("event_msg", now, new
+            {
+                type = "token_count",
+                rate_limits = new
+                {
+                    plan_type = current.Plan,
+                    primary = new
+                    {
+                        used_percent = shortUsed,
+                        window_minutes = 300,
+                        resets_at = now + 3600
+                    },
+                    secondary = new
+                    {
+                        used_percent = 58,
+                        window_minutes = current.Minutes,
+                        resets_at = current.Reset
+                    }
+                }
+            });
+            string prefix = Add(now - 2, "blank", current with
+            {
+                Plan = ""
+            }) + Record(now, "known");
+            File.WriteAllText(log, prefix + Both(75));
+            using var j = new Journal(test, index);
+            j.ScanUpdates(now);
+            var row = j.Collect(current, now).Single(r => r.Meter?.Plan == "");
+            Check(j.Canonical(row.Meter!) == null && j.CanonicalFor(row)?.Plan == current.Plan &&
+                j.CanonicalFor(row with
+                {
+                    Input = 999
+                }) == null, "canonical period requires an assigned and unchanged row");
+            Check(j.Companions(now).Single().Secondary.Left == 25 && j.Companions(now - 1).Count == 0 &&
+                j.Windows(now - 1, current).Count == 0, "future readings are not visible after rollback");
+            File.WriteAllText(log, prefix + Both(100));
+            Check(j.Scan(now) && j.Companions(now).Single().Secondary.Left == 0, "secondary-only correction republishes");
+            using var warm = new Journal(test, index);
+            warm.ScanUpdates(now);
+            var pair = warm.Companions(now).Single();
+            Check(pair.Primary == warm.Readings(now).Last() && pair.Secondary is { Minutes: 300, Left: 0 } &&
+                warm.Windows(now).Count == 1 && warm.Capture(now).Rows.Count == 2 && warm.Readings(now).Count == 2,
+                "paired window survives restart without extra calls or primary readings");
+            string cacheFile = Directory.EnumerateFiles(index, "*.json").Single();
+            var cached = JsonSerializer.Deserialize<Segment>(File.ReadAllText(cacheFile))!;
+            cached.Companions[0] = new(pair.Primary, pair.Secondary with
+            {
+                Stamp = now - 1,
+                Used = 12
+            });
+            File.WriteAllText(cacheFile, JsonSerializer.Serialize(cached));
+            using (var repairedPair = new Journal(test, index))
+            {
+                repairedPair.ScanUpdates(now);
+                Check(repairedPair.Companions(now).Single() == pair, "inconsistent cached pairs trigger a replay");
+            }
+            File.AppendAllText(log, Meter(now, other));
+            warm.Scan(now);
+            Check(warm.CanonicalFor(row) == null && warm.CountUnknown(now - 2, now) == 1,
+                "multiple plans revoke the earlier anonymous assignment");
+            warm.Scan(future);
+            Check(warm.Companions(future).Count == 0, "paired windows expire with their primaries");
+        }
     }
 }

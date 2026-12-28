@@ -94,6 +94,7 @@ public partial class Dashboard
         string status = localOnly ? T("仅本机历史", "Local history only")
             : CheckingIdentity ? T("账号待确认", "Account unverified")
             : limits.Count == 0 && offline ? T("未连接", "Offline")
+            : refreshPending ? T("等待新读数", "Awaiting sync")
             : limits.Count == 0 ? getting ? T("正在同步额度", "Syncing quota") : T("额度未同步", "Quota unavailable")
             : accountOverlap ? T("周期归属待确认", "Cycle ownership unclear")
             : snapshot ? T("上次快照", "Last snapshot")
@@ -504,7 +505,7 @@ public partial class Dashboard
         sync.Children.Add(Divider());
         quotaSyncPicker = InlineSetting(T("账号额度查询", "Account quota"), T("从 Codex 同步额度", "Query Codex for the latest snapshot"),
             English ? new[] { "1 min", "2 min", "5 min", "10 min" } : new[] { "1 分钟", "2 分钟", "5 分钟", "10 分钟" },
-            new[] { 60, 120, 300, 600 }, prefs.SyncSeconds, v => { prefs.SyncSeconds = v; nextPoll = Math.Min(nextPoll, Now + v); },
+            new[] { 60, 120, 300, 600 }, prefs.SyncSeconds, v => { prefs.SyncSeconds = v; nextPoll = Math.Min(nextPoll, SyncClock + v); },
             pausedHint: T("仅本机历史 · 在「常规」的连接设置中启用额度查询", "Local history only. Enable quota sync in General → Connection settings."));
         sync.Children.Add(Pad(quotaSyncPicker, 0, 16, 0, 13));
         syncLabel = PrefNote("");
@@ -563,7 +564,7 @@ public partial class Dashboard
         if (prefs.ShowTitles && !closing)
         {
             titles = data;
-            lastNames = Now;
+            lastNames = SyncClock;
             Notify(data.Count == 0 ? T("未找到可读标题，继续使用匿名编号", "No titles found. Using aliases.") : T("仅在本机显示会话标题", "Session titles are visible locally"));
             if (page is 0 or 1)
                 Render();

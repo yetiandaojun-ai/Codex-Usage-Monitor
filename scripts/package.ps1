@@ -25,8 +25,12 @@ if ($commit -cne (Invoke-ReleaseGit @('rev-parse','--verify','HEAD'))) {
     throw 'HEAD must be the release tag commit.'
 }
 $inventory = @(Invoke-ReleaseGit @('ls-tree','-r','--name-only',$commit))
+$releaseRoot = Join-Path $artifacts 'release'
+$destination = Join-Path $releaseRoot $Tag
+if (Test-Path -LiteralPath $destination) {
+    throw "Release destination already exists: $destination. Preserve it elsewhere or use a fresh checkout."
+}
 $work = New-MonitorRun 'publish'
-$release = Join-Path $artifacts 'release'
 $sourceName = "$appName-$version-source.zip"
 $sourceZip = Join-Path $work $sourceName
 $source = Join-Path $work 'source'
@@ -41,6 +45,7 @@ Write-Host "Exported $Tag ($commit) to $sourceZip"
 # Switch the project, working directory and helpers to the extracted source.
 # No compiler call below uses the developer checkout, including ignored files.
 . "$source/scripts/common.ps1"
+. "$source/scripts/release-assets.ps1"
 if ((Get-MonitorVersion) -cne $version) { throw 'Archived version mismatch.' }
 & "$source/scripts/check-source.ps1"
 & "$source/scripts/test.ps1" -Offline:$Offline
@@ -85,7 +90,7 @@ foreach ($file in $docs) {
     if (-not [IO.File]::Exists((Join-Path $repo $file))) { throw "Missing package document: $file" }
 }
 
-$packages = foreach ($flavor in @('portable', 'lite')) {
+foreach ($flavor in @('portable', 'lite')) {
     $selfContained = ($flavor -eq 'portable').ToString().ToLowerInvariant()
     $properties = @("-p:SelfContained=$selfContained", '-p:PublishSingleFile=true', '-p:DebugSymbols=false', '-p:DebugType=none')
     if ($flavor -eq 'portable') { $properties += '-p:IncludeNativeLibrariesForSelfExtract=true' }
@@ -117,7 +122,11 @@ $packages = foreach ($flavor in @('portable', 'lite')) {
     [IO.Compression.ZipFile]::CreateFromDirectory($bundle, $archive, [IO.Compression.CompressionLevel]::Optimal, $false)
     $extracted = Join-Path $work $flavor 'extracted'
     [IO.Compression.ZipFile]::ExtractToDirectory($archive, $extracted)
-    foreach ($original in Get-ChildItem -LiteralPath $bundle -Recurse -File) {
+    $originals = @(Get-ChildItem -LiteralPath $bundle -Recurse -File -Force)
+    if (@(Get-ChildItem -LiteralPath $extracted -Recurse -File -Force).Count -ne $originals.Count) {
+        throw "Unexpected archive contents: $name"
+    }
+    foreach ($original in $originals) {
         $relative = [IO.Path]::GetRelativePath($bundle, $original.FullName)
         $copy = Join-Path $extracted $relative
         if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $original.FullName).Hash) {
@@ -125,16 +134,6 @@ $packages = foreach ($flavor in @('portable', 'lite')) {
         }
     }
     Invoke-MonitorTest -Exe (Join-Path $extracted "$appName.exe") -OutputDirectory (Join-Path $work $flavor 'test') | Out-Host
-    $name
 }
 
-# Keep previous assets intact until all source and binary checks have passed.
-$null = [IO.Directory]::CreateDirectory($release)
-$hashes = foreach ($name in @($sourceName) + $packages) {
-    $hash = (Get-FileHash -LiteralPath (Join-Path $work $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-    Copy-Item -LiteralPath (Join-Path $work $name) -Destination $release -Force
-    if ((Get-FileHash -LiteralPath (Join-Path $release $name)).Hash -ne $hash) { throw "Copy failed: $name" }
-    "$hash  $name"
-}
-[IO.File]::WriteAllText((Join-Path $release 'SHA256SUMS'), ($hashes -join [char]10) + [char]10, [Text.UTF8Encoding]::new($false))
-Write-Host "Verified release assets in $release"
+Publish-MonitorRelease -Work $work -ReleaseRoot $releaseRoot -Version $version

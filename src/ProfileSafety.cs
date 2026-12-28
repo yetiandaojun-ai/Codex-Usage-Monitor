@@ -84,15 +84,15 @@ public partial class Dashboard
             bool migrated = existing && prefs.LegacyImported && string.IsNullOrEmpty(prefs.LedgerGeneration);
             if (!prefs.BindLedger(accounts, migrated))
                 return Fail(T("无法安全隔离旧历史，已停止写入。", "Unable to isolate old history safely. Writes stopped."));
-            archive = MeterArchive.Open(Path.Combine(Paths.Local, "quota-trail-v3.json"), accounts.Generation, migrated, id => accounts.Find(id) != null);
+            archive = MeterArchive.Open(Path.Combine(Paths.Local, "quota-trail-v3.json"), accounts.Generation, migrated, id => accounts.Find(id) != null, accounts.ReserveThrough);
             if (migrated && archive.Failed)
                 return Fail(T("无法迁移额度历史，已保留导入标记。请关闭占用文件的程序后重试。", "Could not migrate quota history. The import is still pending. Close other programs using the file and retry."));
             prefs.LegacyImported = false;
             if (!prefs.Save())
                 return Fail(T("无法保存当前档案，已停止写入，请检查权限。", "Cannot save this profile. Check permissions."));
             profileReady = true;
-            if (prefs.HistoryIsolated)
-                MessageBox.Show(this, T("账号账本已变化。未能确认归属的旧任务和提醒已另存为 .isolated 备份，不会关联到新账号。", "The account ledger changed. Unverified tasks and alerts were preserved in an .isolated backup."), Title);
+            if (prefs.HistoryIsolated || archive.Isolated)
+                MessageBox.Show(this, T("部分旧记录无法确认归属。原文件已另存为 .isolated 备份，这些记录不会关联到其他账号。", "Some records could not be matched to an account. The originals have been kept in .isolated backups."), Title);
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)

@@ -142,7 +142,7 @@ public partial class Dashboard
         if (IsSample || closing)
             return;
         long now = Now;
-        if (!ready || offline || fetchFailed || accountOverlap || accountId <= 0 || Active() is not { } q)
+        if (!ready || offline || refreshPending || HasReadIssue || accountOverlap || accountId <= 0 || Active() is not { } q)
         {
             if (surgeWindow != null)
             {

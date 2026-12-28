@@ -90,6 +90,8 @@ public partial class Dashboard
                 Minutes = 300,
                 Used = 97
             };
+            int linkCount = accounts.Links.Count;
+            int trailCount = archive.Reads.Count;
             live = initial with
             {
                 Reset = Now - 1
@@ -98,6 +100,9 @@ public partial class Dashboard
             ExpireQuota(Now);
             StateTests.Check(Active() == shortWindow && ActiveLimits().Single() == shortWindow && accountId == originalId,
                 "short-window-only fallback after the primary resets");
+            StateTests.Check(AwaitingPrimary && linkCount == accounts.Links.Count &&
+                trailCount == archive.Reads.Count && currentRows.Count == 0 && exportList.Count == 0,
+                "a cached secondary cap cannot create a billing link, archive reading or request export");
             SetActiveQuota(initial, accounts.Find(originalId)!.Identity);
             SyncCurrent(true);
             Render();

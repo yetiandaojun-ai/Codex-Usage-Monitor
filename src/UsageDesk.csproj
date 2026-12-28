@@ -1,4 +1,11 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project>
+  <!-- Set these before Sdk.props so direct project builds also ignore parent files. -->
+  <PropertyGroup>
+    <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>
+    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>
+    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>
+  </PropertyGroup>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
@@ -10,7 +17,7 @@
     <Product>Codex Usage Monitor</Product>
     <Authors>Codex Usage Monitor contributors</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <Version>3.3.1</Version>
+    <Version>3.4.0</Version>
     <RootNamespace>UsageDesk</RootNamespace>
     <ApplicationIcon>meter.ico</ApplicationIcon>
     <DebugType>none</DebugType>
@@ -22,7 +29,7 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <NuGetAudit>true</NuGetAudit>
     <NuGetAuditMode>all</NuGetAuditMode>
-    <WarningsAsErrors>$(WarningsAsErrors);NU1901;NU1902;NU1903;NU1904</WarningsAsErrors>
+    <WarningsAsErrors>$(WarningsAsErrors);NU1900;NU1901;NU1902;NU1903;NU1904</WarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
     <!-- Keep local backup folders out of the embedded offline suite. -->
@@ -31,4 +38,5 @@
     <EmbeddedResource Include="rates.json" LogicalName="UsageDesk.rates.json" />
     <None Update="rates.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
 </Project>

@@ -1,6 +1,8 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 
 namespace UsageDesk;
 
@@ -21,8 +23,14 @@ public partial class Dashboard
         if (fetchFailed)
             return (ready ? T("读取失败，显示上次统计 · 正在重试", "Read failed · Retrying with saved data") :
                 T("读取失败，正在重试", "Read failed · Retrying"), true);
+        if (book != null && book.MissingRoots != 0)
+            return (T("日志目录不可用 · 暂停明细导出", "Log folder unavailable · Export paused"), true);
         if (errors > 0)
             return (T($"{N(errors)} 处读取异常 · 统计可能不完整", $"{N(errors)} log errors · Data may be incomplete"), true);
+        if (accounts.SaveFailed)
+            return (T("账号账本未保存 · 请重新同步", "Ledger not saved · Retry sync"), true);
+        if (archive.Failed && !archive.Loaded)
+            return (T("额度轨迹不可读 · 解除占用后重启", "History unavailable · Unlock and reopen"), true);
         if (CheckingIdentity)
             return (T("身份待确认 · 暂停分享和导出", "Unverified · Sharing paused"), true);
         if (accountOverlap && picked == null && page < 3)
@@ -32,14 +40,16 @@ public partial class Dashboard
                 T("正在核对本机记录与额度…", "Checking activity and quota…"), false);
         if (offline && !HistoryOnly)
             return (T("同步失败 · 点击查看详情", "Sync failed · View details"), true);
-        if (noticeUntil > Now && notice != null)
-            return (notice, false);
         if (ratesBad)
             return (T("使用备用价格表 · 查看详情", "Fallback rates · View details"), true);
         if (alertError != null)
             return (alertError, true);
         if (stats.Unpriced > 0)
             return (T($"{N(stats.Unpriced)} 笔未定价", $"{N(stats.Unpriced)} unpriced"), true);
+        if (book != null && book.CounterConflicts > 0)
+            return (T($"{N(book.CounterConflicts)} 笔用量冲突，未计入", $"{N(book.CounterConflicts)} conflicting totals excluded"), true);
+        if (book != null && book.PricingWarnings > 0)
+            return (T("存在计价字段异常 · 查看详情", "Pricing warnings · View details"), true);
         if (unknown > 0)
             return (T($"{N(unknown)} 笔待确认", $"{N(unknown)} pending"), false);
         if (HistoryOnly)
@@ -57,7 +67,7 @@ public partial class Dashboard
             return (T("读取异常", "Log error"), Warm, warning);
         if (CheckingIdentity)
             return (T("身份待确认", "Unverified"), Warm, warning);
-        if (manualRefresh || getting && !HistoryOnly || refreshPending)
+        if (manualRefresh || getting && !HistoryOnly || refreshPending && !offline)
             return (HistoryOnly ? T("扫描中…", "Scanning…") : T("同步中…", "Syncing…"), Purple, Tint);
         if (HistoryOnly)
             return (T("仅本机历史", "Local only"), Sub, Light);
@@ -70,8 +80,46 @@ public partial class Dashboard
         return (T("已连接", "Connected"), Teal, Aqua);
     }
 
+    Border? actionBar;
+    TextBlock? actionText;
+
+    // This live region carries transient confirmations and rejections. A
+    // persistent read/sync error remains visible in the status bar below it.
+    Border ActionFeedback()
+    {
+        actionText = Txt("", 12.5, Ink, true);
+        actionText.TextWrapping = TextWrapping.Wrap;
+        AutomationProperties.SetLiveSetting(actionText, AutomationLiveSetting.Polite);
+        var close = Tool("close", T("关闭操作提示", "Dismiss notification"), () =>
+        {
+            noticeUntil = 0;
+            UpdateActionFeedback();
+        });
+        actionBar = Pad(Box(Col("a * a", Pad(Icon("info", Purple, 16), 9, 0, 11),
+            Pad(actionText, 0, 6, 9, 6), close), Tint, 9, 3), 21, 6, 21, 0);
+        actionBar.Visibility = Visibility.Collapsed;
+        return actionBar;
+    }
+    void UpdateActionFeedback()
+    {
+        if (actionBar == null || actionText == null)
+            return;
+        if (string.IsNullOrWhiteSpace(notice) || noticeUntil <= Now)
+        {
+            actionBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (actionBar.Visibility == Visibility.Visible && actionText.Text == notice)
+            return;
+        actionText.Text = notice;
+        actionBar.Visibility = Visibility.Visible;
+        if (AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            UIElementAutomationPeer.CreatePeerForElement(actionText)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+
     void RenderSyncStatus(Limit? q)
     {
+        UpdateActionFeedback();
         if (netStatus != null)
         {
             var badge = ConnectionBadge(q);
@@ -111,6 +159,10 @@ public partial class Dashboard
         var note = loginUnverified
             ? T("登录状态已变化。确认新账号前，已隐藏上次余额并暂停分享和导出。", "The sign-in changed. The previous balance is hidden and sharing is paused until verification.")
             : T("已收到额度读数，但无法确认所属账号。账号用量、分享和导出已暂停。", "We received quota data without a verified account. Account usage and sharing are paused.");
+        if (accounts.SaveFailed)
+            note = T("账号信息未能保存，已暂停账号统计。请检查文件占用或写入权限后重新同步。", "Account information could not be saved. Check file access, then retry.");
+        else if (archive.Failed && !archive.Loaded)
+            note = T("无法读取历史轨迹，暂时不能安全分配新账号编号。请检查文件占用，恢复后重新打开助手。", "Could not read previous quota history. New account assignment is paused. Restore file access and reopen the monitor.");
         var retry = ActionButton(T("重新同步", "Retry"), Manual, "refresh", true);
         var heading = Row(Box(Icon("people", Purple, 19), Tint, 9, 9), Pad(Txt(title, 17, Ink, true), 10));
         var panel = Pad(PanelCard(Stack(heading, Pad(AccountNote(note), 0, 13, 0, 17),

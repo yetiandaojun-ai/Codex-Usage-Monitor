@@ -27,8 +27,12 @@ internal static class AccountRange
         return new DateTimeOffset(local, offset).ToUnixTimeSeconds();
     }
 
+    // A merged anchor may be 30 seconds later than the displayed reset.
+    // Keep the journal's 10-second tail too, then filter by each row's time.
+    internal static bool CanOverlap(Limit q, long since) => q.Reset + 30 + 10 > since;
+
     internal static List<Entry> Rows(IEnumerable<AccountPeriod> items, Func<Limit, List<Entry>> read,
-        long since, long now) => items.Where(p => !p.Conflict && p.Window.Reset + 10 > since)
+        long since, long now) => items.Where(p => !p.Conflict && CanOverlap(p.Window, since))
         .SelectMany(p => read(p.Window)).Where(r => r.Time >= since && r.Time <= now)
         .DistinctBy(r => r.Id).ToList();
 }
@@ -174,7 +178,7 @@ public partial class Dashboard
     {
         var latest = items.OrderByDescending(p => p.Window.Stamp);
         var start = AccountStart(accountScope);
-        return accountScope == 0 ? latest.Take(1) : latest.Where(p => p.Window.Reset + 10 > start);
+        return accountScope == 0 ? latest.Take(1) : latest.Where(p => AccountRange.CanOverlap(p.Window, start));
     }
     List<Entry> AccountRows(IEnumerable<AccountPeriod> items, int scope, long? at = null)
     {
@@ -198,6 +202,8 @@ public partial class Dashboard
     }
     FrameworkElement AccountBalance(ResourceSlot slot)
     {
+        if (slot.RefreshPending)
+            return Mid(FitMetric(Txt(PendingForecast.Detail, 13, Sub, true)));
         var expired = slot.IsExpired;
         FrameworkElement Reading(Limit q, bool primary)
         {
@@ -226,7 +232,8 @@ public partial class Dashboard
         bool here = slot.IsCurrent, expired = slot.IsExpired;
         var owner = Tip(Txt(person.Name, 16, Ink, true), person.Name);
         owner.MaxWidth = 170;
-        var state = here ? T("当前登录", "Signed in") : slot.SignedIn ? T("当前账号 · 离线快照", "Current · Offline") :
+        var state = slot.RefreshPending ? T("额度待更新", "Quota pending") :
+            here ? T("当前登录", "Signed in") : slot.SignedIn ? T("当前账号 · 离线快照", "Current · Offline") :
             expired ? T("已到期 " + ResourceAge(Now - q.Reset, true), Now - q.Reset < 60 ? "Just expired" : "Expired " + AccountAgeLabel(Now - q.Reset)) :
             last.Automatic ? T("上次快照", "Snapshot") : T("手动归属", "Manual");
         var accent = slot.SignedIn ? Purple : Teal;
@@ -269,7 +276,8 @@ public partial class Dashboard
         var cost = Value(T(usageScope + " · API 等值", "Est. USD · " + usageScope), shown ? Cash(sum) : "—", shown ? Converted(sum) : T("暂不计入", "Excluded"), T("按本机记录和价格表估算", "Based on local activity and the rate card"));
         var metrics = Col("1.68* 1 1* .96*", Pad(quotaCell, 0, 0, 21), new Border { Background = B(Line) }, Pad(token, 21), Pad(cost, 12));
         var summary = Stack(Col("* a", FitMetric(title), right), Pad(metrics, 0, 15, 0, 14), Divider());
-        string label = expired ? T("已到期，未计入余量", "Expired, excluded") : slot.Conflict ? T("周期冲突，未计入余量", "Cycle conflict, excluded") :
+        string label = slot.RefreshPending ? T("可用量估算暂停", "Estimate paused") :
+            expired ? T("已到期，未计入余量", "Expired, excluded") : slot.Conflict ? T("周期冲突，未计入余量", "Cycle conflict, excluded") :
             slot.Blocked ? OtherQuotaLabel(slot.Effective) + (here ? T(" · 当前受限", " · Blocked") : T(" · 快照受限", " · Blocked at last sync")) :
             slot.TokensLeft == null && slot.ValueLeft == null ? MonitorRules.WindowLabel(slot.Effective) + T("样本不足，暂不估算", " · More data needed") :
             T("预计可用  ", "Est. available  ") + (slot.TokensLeft is long tokens ? Num(tokens) + T(" Token", " tokens") : T("Token 暂缺", "Tokens unavailable")) +

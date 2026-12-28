@@ -1,5 +1,7 @@
 using System;
+using System.Linq;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -48,9 +50,15 @@ public partial class Dashboard
     FrameworkElement FloatSettingsContent(Action close)
     {
         var body = Stack();
-        var headline = PrefHeading(T("悬浮窗设置", "Floating window"), "mini", Chip(T("自动保存", "Auto-save"), Teal, Aqua));
-        var modeNote = PrefNote(T("也可直接在悬浮窗中切换。", "You can also switch views in the floating window."));
-        Border modes = null!;
+        bool local = HistoryOnly;
+        var headline = PrefHeading(T("悬浮窗设置", "Floating window"), "mini",
+            Chip(local ? T("仅本机历史", "Local history only") : T("自动保存", "Auto-save"), Teal, Aqua));
+        var onlineModes = new[] { T("实时监控", "Live"), T("极简", "Compact"), T("多账号", "Accounts") };
+        var labels = local ? new[] { onlineModes[1], T("账号快照", "Snapshots") } : onlineModes;
+        var modeNote = PrefNote(local
+            ? T($"本次运行可切换模式和悬停展开。恢复额度查询后沿用「{onlineModes[OnlineMiniMode]}」。",
+                $"View and hover changes apply to this session. Reconnect to restore {onlineModes[OnlineMiniMode]}.")
+            : T("也可直接在悬浮窗中切换。", "You can also switch views in the floating window."));
         void Change(Action action, bool resize = false)
         {
             action();
@@ -63,11 +71,9 @@ public partial class Dashboard
                     SyncFloatStyle();
             }
         }
-        modes = Switcher(new[] { T("实时监控", "Live"), T("极简", "Compact"), T("多账号", "Accounts") }, prefs.MiniMulti ? 2 : prefs.MiniCompact ? 1 : 0, i => Change(() =>
-        {
-            prefs.MiniCompact = i == 1;
-            prefs.MiniMulti = i == 2;
-        }, true));
+        int offset = local ? 1 : 0;
+        var modes = Switcher(labels, MiniSelection - offset, i => SetMiniMode(i + offset));
+        AutomationProperties.SetAutomationId(modes, "float-view");
         var mode = Col("* a", Txt(T("显示模式", "View"), 13.5, Ink, true), modes);
         var opacity = InlineSetting(T("不透明度", "Opacity"), T("数值越大，背景越实", "Higher values are more opaque"), new[] { "50%", "65%", "80%", "90%", "100%" }, new[] { 50, 65, 80, 90, 100 },
             (int)Math.Round(prefs.FloatOpacity * 100), v => { prefs.FloatOpacity = v / 100d; SyncFloatStyle(); });
@@ -81,11 +87,15 @@ public partial class Dashboard
             var toggle = Toggle(label, value, v => Change(() => action(v), true));
             return Col("* a", Txt(label, 13, Ink, true), toggle);
         }
-        var fields = Stack(Col("a *", Txt(T("实时监控数据", "Live metrics"), 13.5, Ink, true), End(PrefNote(T("按需显示", "Choose what to show")))),
+        var fields = Stack(Col("a *", Txt(T("实时监控数据", "Live metrics"), 13.5, Ink, true),
+                End(PrefNote(local ? T("仅本机历史 · 已暂停", "Paused in local history") : T("按需显示", "Choose what to show")))),
             Pad(Col("* 28 *", Slot(T("Token 用量", "Tokens"), prefs.ShowMiniTokens, b => prefs.ShowMiniTokens = b), new Grid(),
                 Slot(T("API 等值", "Est. API cost"), prefs.ShowMiniCost, b => prefs.ShowMiniCost = b)), 0, 4),
             Col("* 28 *", Slot(T("消耗速度", "Usage rate"), prefs.ShowMiniSpeed, b => prefs.ShowMiniSpeed = b), new Grid(),
                 Slot(T("耗尽预测", "Forecast"), prefs.ShowMiniForecast, b => prefs.ShowMiniForecast = b)));
+        AutomationProperties.SetAutomationId(fields, "float-live-metrics");
+        fields.IsEnabled = !local;
+        fields.Opacity = local ? .68 : 1;
         body.Children.Add(Pad(PanelCard(fields, 16), 0, 14));
         var snap = Toggle(T("贴边吸附", "Snap to edges"), prefs.FloatSnap, b => Change(() =>
         {
@@ -100,14 +110,16 @@ public partial class Dashboard
             if (b)
                 FloatFit(true);
         }));
-        var hover = Toggle(T("悬停展开", "Expand on hover"), prefs.FloatHover, b => Change(() =>
+        var hover = Toggle(T("悬停展开", "Expand on hover"), FloatHover, b => Change(() =>
         {
-            prefs.FloatHover = b;
+            if (local)
+                historyFloatHover = b;
+            else
+                prefs.FloatHover = b;
             if (b)
             {
-                prefs.MiniCompact = true;
-                prefs.MiniMulti = false;
-                SetOption(modes, 1);
+                ChooseMiniMode(1);
+                SetOption(modes, 1 - offset);
             }
         }, true));
         var game = Toggle(T("全屏时隐藏", "Hide in full screen"), prefs.FloatFullscreen, b => Change(() => { prefs.FloatFullscreen = b; RevealFloat(); }));
@@ -153,9 +165,97 @@ public partial class Dashboard
         prefs.FloatSnap = true;
         prefs.FloatHover = prefs.FloatTuck = prefs.FloatFullscreen = false;
         prefs.MiniCompact = prefs.MiniMulti = false;
+        historyMiniMode = null;
+        historyFloatHover = null;
         floatExpanded = floatPass = false;
         RevealFloat();
         SyncFloatStyle();
+    }
+
+    RadioButton[] CheckFloatSettings()
+    {
+        var panel = FloatSettingsContent(() => { });
+        panel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        panel.Arrange(new Rect(panel.DesiredSize));
+        var selector = InView<Border>(panel).Single(b => AutomationProperties.GetAutomationId(b) == "float-view");
+        var views = InView<RadioButton>(selector).ToArray();
+        var metrics = InView<StackPanel>(panel).Single(b => AutomationProperties.GetAutomationId(b) == "float-live-metrics");
+        StateTests.Check(views.Length == (HistoryOnly ? 2 : 3) &&
+            views[MiniSelection - (HistoryOnly ? 1 : 0)].IsChecked == true &&
+            selector.ActualWidth > 0 && selector.ActualWidth < panel.ActualWidth, "float settings show the selected view");
+        StateTests.Check(InView<Button>(metrics).Count(b => b.IsEnabled == !HistoryOnly) == 4, "live metric options follow quota access");
+        return views;
+    }
+
+    // Unshown, synthetic WPF controls. No Loaded event, timer, login or tray.
+    internal static void CheckFloatingViews()
+    {
+        if (Paths.LocalEnabled)
+            throw new InvalidOperationException("Requires synthetic data");
+        bool english = English;
+        try
+        {
+            foreach (bool en in new[] { false, true })
+            {
+                var now = Now;
+                var demo = SampleWorkspace.Create(now);
+                using var journal = new Journal(demo);
+                var d = new Dashboard("float-self-test", englishDemo: en) { book = journal, ready = true, syncComplete = true, mini = true };
+                var fixture = (ExampleUsageSource)d.source;
+                var week = demo.Active;
+                d.SetActiveQuota(week, "sample-a");
+                d.SyncCurrent(true);
+                d.FitMiniView();
+                d.CheckFloatSettings();
+                d.refreshPending = true;
+                d.UpdateMiniSync();
+                StateTests.Check(d.miniForecast.Text == PendingForecast.Title && d.miniUsageRate.Text == "" &&
+                    Equals(d.miniForecastBlock.ToolTip, PendingForecast.Detail) && d.miniAmount.Text == "—", "reset pauses mini forecast and tooltip");
+                d.offline = true;
+                d.UpdateMiniSync();
+                StateTests.Check(d.miniStatus.Text == T("离线", "Offline") && d.miniForecast.Text == PendingForecast.Title,
+                    "offline retry is not a running sync");
+                d.SetMiniMode(2);
+                var slot = d.ResourceSlots().Single();
+                StateTests.Check(slot is { RefreshPending: true, SignedIn: false, IsCurrent: false, TokensLeft: null, ValueLeft: null } &&
+                    d.miniAggregate.Text == PendingForecast.Detail && d.miniSlots[0].Primary.Value.Text == "—", "no estimated availability before a fresh reading");
+                var cap = new Limit(now + 1800, 300, 100, week.Plan, week.Stamp);
+                d.SetActiveQuota(week, "sample-a", new() { week, cap });
+                var other = demo.Periods[1].Window with
+                {
+                    Used = 100
+                };
+                d.SetActiveQuota(other, "sample-b");
+                d.Mini();
+                var saved = d.ResourceSlots().Single(s => s.Person.Identity == "sample-a");
+                StateTests.Check(saved.Blocked && !saved.IsCurrent && saved.Effective == cap && saved.Period.Window.Minutes == week.Minutes &&
+                    saved.ValueLeft == 0 && d.miniAggregate.Text == RemainingTokens(0), "switching accounts preserves the saved short cap");
+                d.loginUnverified = true;
+                d.Mini();
+                StateTests.Check(d.ResourceSlots().All(s => !s.SignedIn && s.TokensLeft == 0) && d.miniAggregate.Text == RemainingTokens(0),
+                    "unverified login retains only saved constraints");
+                d.loginUnverified = false;
+                d.SetMiniMode(0);
+                fixture.LocalOnly = true;
+                d.prefs.FloatScale = .85;
+                d.FitMiniView();
+                var modes = d.CheckFloatSettings();
+                StateTests.Check(d.MiniMode == 2 && d.miniAggregate.Text == RemainingTokens(0) && modes[1].IsChecked == true,
+                    "local history defaults to saved accounts");
+                modes[0].IsChecked = true;
+                StateTests.Check(d.MiniMode == 1 && d.Height == d.MiniHeight && d.miniStage.Child == d.miniSingle, "local compact view at 85 percent");
+                d.prefs.FloatScale = 1.25;
+                d.ToggleMiniSize();
+                StateTests.Check(d.MiniMode == 2 && d.Width == d.MiniWidth && d.miniPanel.Child == d.miniOther,
+                    "expand to snapshots at 125 percent");
+                d.CheckFloatSettings()[0].IsChecked = true;
+                fixture.LocalOnly = false;
+                d.FitMiniView();
+                StateTests.Check(d.MiniMode == 0 && d.CheckFloatSettings()[0].IsChecked == true,
+                    "reconnect restores the selected live view");
+            }
+        }
+        finally { UiStyle.Apply(new Preferences(), false); I18n.English = english; }
     }
 }
 
@@ -196,5 +296,6 @@ internal static class FloatTests
         Check(test.FloatOpacity == .5 && test.FloatScale == 1, "invalid stored settings");
         test.FloatScale = 2;
         Check(test.FloatScale == 1.25, "max scale");
+        Dashboard.CheckFloatingViews();
     }
 }

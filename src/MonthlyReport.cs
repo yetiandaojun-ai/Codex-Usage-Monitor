@@ -80,12 +80,14 @@ public partial class Dashboard
             Notify(T("暂时没有可导出的月报", "No monthly report to export"));
             return;
         }
+        var ticket = PrepareReportExport();
+        if (ticket == null)
+            return;
         string snapshot = MonthlySummary(m, MonthlySpendFor(m.Month), tariff.UsdCny);
         if (!string.IsNullOrEmpty(MonthWarning))
             snapshot += MonthWarning + Environment.NewLine;
         var picker = new SaveFileDialog { Title = T("导出匿名月报", "Export anonymized report"), FileName = T("Codex月报-", "Codex-monthly-") + m.Month, Filter = T("文本文件|*.txt", "Text files|*.txt") };
-        var ticket = PrepareExport(true);
-        if (ticket == null || picker.ShowDialog(this) != true || !ConfirmExport(ticket))
+        if (picker.ShowDialog(this) != true || !ConfirmExport(ticket))
             return;
         try
         {
@@ -173,6 +175,8 @@ public partial class Dashboard
         var index = Math.Max(0, months.FindIndex(m => m.Month == selectedReportMonth));
         var m = displayedReportMonth = months[index];
         var fee = MonthlySpendFor(m.Month);
+        if (monthView is { } published)
+            displayedReportTicket = CaptureExport(Array.Empty<Entry>(), published.Revision, published);
         void Select(int i)
         {
             if (i < 0 || i >= months.Count || i == index)

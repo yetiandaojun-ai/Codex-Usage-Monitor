@@ -12,7 +12,7 @@ body:
     attributes:
       label: 版本与运行环境 · Version and environment
       description: 助手版本、发行包类型和 Windows 版本。Include your build type and Windows version.
-      placeholder: 3.3.1 / portable / Windows 11 x64
+      placeholder: 3.4.0 / portable / Windows 11 x64
     validations:
       required: true
   - type: dropdown
@@ -21,8 +21,9 @@ body:
       label: 复现环境 · Reproduction mode
       options:
         - 演示模式 · Demo
-        - 本机模式 · Local account
-        - 两种模式 · Both modes
+        - 仅查看本机历史 · Local history only
+        - 连接并同步 · Connect and sync
+        - 多种模式或切换时 · Multiple modes or switching
         - 启动阶段或不确定 · Startup or unknown
     validations:
       required: true
@@ -40,7 +41,7 @@ body:
     id: outcome
     attributes:
       label: 预期与实际结果 · Expected and actual results
-      description: 计量问题请写明筛选范围、时区和是否跨重置周期。For usage discrepancies, include filters, time zone and reset boundaries.
+      description: 计量问题请写明筛选范围、时区和重置周期。布局问题请写明系统缩放、界面缩放和字号。For usage issues include filters, time zone and reset boundaries. For layout include Windows scale, interface zoom and text size.
     validations:
       required: true
   - type: checkboxes
@@ -48,5 +49,5 @@ body:
     attributes:
       label: 隐私检查 · Privacy check
       options:
-        - label: 我已移除凭据、邮箱、真实会话、路径与个人用量。I removed credentials, email addresses, private sessions, paths and personal usage data.
+        - label: 我已移除凭据、邮箱、真实会话、路径与个人用量，不附档案或备份。I removed credentials, email addresses, private sessions, paths, personal usage data, profiles and backups.
           required: true

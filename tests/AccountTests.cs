@@ -7,13 +7,13 @@ namespace UsageDesk;
 // Synthetic snapshots only. Do not open the installed account ledger.
 internal static class AccountTests
 {
+    static void Check(bool ok, string msg)
+    {
+        if (!ok)
+            throw new InvalidDataException("Account ledger: " + msg);
+    }
     public static void Run(string temp)
     {
-        static void Check(bool ok, string msg)
-        {
-            if (!ok)
-                throw new InvalidDataException("Account ledger: " + msg);
-        }
         const long now = 1800000000;
         var empty = Array.Empty<Limit>();
         var first = new Limit(now + 86400, 10080, 24, "pro", now - 120, 2);
@@ -163,7 +163,12 @@ internal static class AccountTests
             Check(offline.Count == 2 && offline.All(p => p.Conflict) &&
                 offline.Select(p => p.Window.Used).ToHashSet().SetEquals(new[] { first.Used, right.Used }),
                 "offline raw anchor freezes both cards even without explicit binding");
-            overlap.BindWindows(new[] { bridge }, null, now);
+            var raw = new[] { first, right, bridge, first, first, right };
+            overlap.BindWindows(reverse ? raw.Reverse() : raw, null, now);
+            var revision = overlap.Revision;
+            overlap.BindWindows(new[] { right, bridge, first with { Used = 66, Stamp = now } }, null, now);
+            Check(overlap.Revision == revision && overlap.Conflict(first) && overlap.Conflict(right),
+                "votes, order and percentages cannot suppress an intermediate reset or change ownership");
             foreach (var current in new[] { first, right })
             {
                 var displayed = overlap.Periods(new[] { current }, now);
@@ -182,7 +187,8 @@ internal static class AccountTests
             overlap.BindWindows(new[] { bridge with { Stamp = boundary.Stamp } }, null, now);
             Check(overlap.Conflict(first), "include the exact history boundary");
             overlap.BindWindows(empty, null, now);
-            Check(!overlap.Conflict(first), "removed anchor releases both accounts");
+            Check(!overlap.Conflict(first) && !overlap.Conflict(right) && overlap.Revision > revision,
+                "removed anchor releases both accounts and invalidates cached attribution");
         }
 
         var drift = AccountLedger.Load(null);
@@ -210,11 +216,17 @@ internal static class AccountTests
             Stamp = now - 2
         };
         int confirmed = unknown.Observe(a, ten);
-        var legacy = File.ReadAllText(unknownFile).Replace(",\"Unconfirmed\":[]", "");
+        var legacy = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            unknown.Salt,
+            unknown.People,
+            unknown.Links
+        });
         File.WriteAllText(unknownFile, legacy);
         unknown = AccountLedger.Load(unknownFile);
-        Check(!legacy.Contains("Unconfirmed") && unknown.IsAvailable && unknown.Unconfirmed.Count == 0,
-            "legacy ledgers have no pending markers");
+        Check(unknown.IsAvailable && unknown.Unconfirmed.Count == 0 && unknown.Limits.Count == 0 &&
+            unknown.LastId == confirmed && File.ReadAllText(unknownFile) == legacy,
+            "legacy ledgers load without inventing caps or rewriting the original file");
         Check(unknown.Observe(null, unverified) == 0, "missing identity yields no account");
         string pendingJson = File.ReadAllText(unknownFile);
         using var pendingDoc = System.Text.Json.JsonDocument.Parse(pendingJson);
@@ -346,5 +358,182 @@ internal static class AccountTests
             replacement.Observe(b, second) == id && AccountLedger.Load(path).Generation == replacement.Generation &&
             AccountLedger.Load(Path.Combine(root, "backup.json")).Generation == reopened.Generation,
             "reused numeric IDs are isolated by generation and restored backups retain their identity");
+        AtomicWrites(root, first with
+        {
+            Used = 10
+        }, second with
+        {
+            Used = 80
+        }, now);
+        SavedWindows(root, first, second, now);
+    }
+
+    static void AtomicWrites(string root, Limit a, Limit b, long now)
+    {
+        string path = Path.Combine(root, "locked.json");
+        var ledger = AccountLedger.Load(path);
+        Check(ledger.EnsureStored(), "empty ledger ready for locked update");
+        string trail = Path.Combine(root, "locked-trail.json");
+        var archive = MeterArchive.Open(trail, ledger.Generation);
+        var original = File.ReadAllBytes(path);
+        var people = ledger.People;
+        var links = ledger.Links;
+        var caps = ledger.Limits;
+        var shortWindow = new Limit(now + 3600, 300, 100, a.Plan, a.Stamp);
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            int failed = ledger.Observe("alpha", a, new() { a, shortWindow });
+            archive.Observe(failed, a);
+            Check(failed == 0 && ledger.SaveFailed && ledger.IsAvailable && ledger.LastId == 0 &&
+                ledger.Revision == 0 && ledger.Matches(a).Count == 0 && ledger.People == people &&
+                ledger.Links == links && ledger.Limits == caps && people.Count + links.Count + caps.Count == 0 &&
+                archive.Reads.Count == 0 && File.ReadAllBytes(path).SequenceEqual(original),
+                "failed account never published to a held reference, trail or disk");
+        }
+        var restarted = AccountLedger.Load(path);
+        int id = restarted.Observe("beta", b);
+        archive = MeterArchive.Open(trail, restarted.Generation);
+        archive.Observe(id, b);
+        archive = MeterArchive.Open(trail, restarted.Generation);
+        Check(id == 1 && restarted.People.Single().Identity == "beta" && restarted.Matches(a).Count == 0 &&
+            archive.Reads.Single().Reading.Used == 80 && archive.Timeline(id, now).Count == 0 &&
+            restarted.SavedLimits(id, b, now).Count == 0 && restarted.Links.Single().Snapshot.Used == b.Used,
+            "an unpublished number has no snapshot to leak into the first successful account");
+        Check(ledger.Observe("alpha", a) == 0 && !ledger.IsAvailable &&
+            AccountLedger.Load(path).Find(id)?.Identity == "beta", "a stale writer cannot overwrite the new owner");
+
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            Check(restarted.Observe("beta", b) == 0 && restarted.SaveFailed && restarted.IsAvailable,
+                "a temporary read lock cannot authorize a write or invalidate the loaded generation");
+        Check(restarted.Assign(a, 0, "manual"), "manual account created");
+        var local = restarted.People.Single(x => x.Identity == null);
+        var markers = restarted.Unconfirmed;
+        long revision = restarted.Revision;
+        original = File.ReadAllBytes(path);
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Check(!restarted.Rename(id, "failed") && !restarted.Assign(a, 0) &&
+                restarted.Observe("alpha", a, new() { a, shortWindow }) == 0 &&
+                restarted.Revision == revision && restarted.Find(id)?.Name != "failed" &&
+                restarted.Find(local.Id) == local && !restarted.Matches(a).Single().Automatic,
+                "failed rename, unassignment and automatic promotion preserve committed records");
+            restarted.Observe(null, b);
+            Check(restarted.Conflict(b) && restarted.Unconfirmed == markers && markers.Count == 0 &&
+                File.ReadAllBytes(path).SequenceEqual(original), "anonymous safety survives a failed marker write");
+        }
+        restarted.BindWindows(Array.Empty<Limit>(), b, now);
+        Check(!restarted.SaveFailed && AccountLedger.Load(path).Conflict(b), "retry persists anonymous marker");
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Check(restarted.Observe("beta", b) == 0 && restarted.Conflict(b) && restarted.Unconfirmed.Count == 1,
+                "a failed verification cannot clear the protected state");
+        Check(restarted.Observe("beta", b) == id && !restarted.Conflict(b) && !restarted.SaveFailed &&
+            restarted.Assign(a, 0), "successful retry commits verification and unassignment");
+        restarted = AccountLedger.Load(path);
+        Check(restarted.Find(local.Id) == null && restarted.Observe("gamma", a) > local.Id &&
+            Directory.GetFiles(root, "locked.json.*.new").Length == 0, "retired numbers stay retired across restart");
+
+        string orphanPath = Path.Combine(root, "orphan.json");
+        var orphan = AccountLedger.Load(orphanPath);
+        Check(orphan.EnsureStored() && orphan.ReserveThrough(0) && !orphan.ReserveThrough(-1) &&
+            !orphan.ReserveThrough(int.MaxValue) && !orphan.ReserveThrough(int.MaxValue - 2) &&
+            orphan.LastId == 0, "reject invalid reservations without using up the ID space");
+        using (new FileStream(orphanPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Check(!orphan.ReserveThrough(9) && orphan.SaveFailed && orphan.LastId == 0 &&
+                AccountLedger.Load(orphanPath).LastId == 0, "failed orphan reservation cannot claim durability");
+        Check(orphan.ReserveThrough(9) && !orphan.SaveFailed && orphan.Revision == 0 &&
+            orphan.People.Count == 0 && orphan.Links.Count == 0, "reserve without creating a profile or assigning requests");
+        using (new FileStream(orphanPath, FileMode.Open, FileAccess.Read, FileShare.None))
+            Check(orphan.ReserveThrough(9) && orphan.ReserveThrough(1) && !orphan.SaveFailed,
+                "equal or lower reservations require no file access");
+        orphan = AccountLedger.Load(orphanPath);
+        Check(orphan.LastId == 9 && orphan.Observe("next", a) == 10 && orphan.Find(9) == null,
+            "an unassigned historical ID cannot be inherited by a new login after restart");
+    }
+
+    static void SavedWindows(string root, Limit a, Limit b, long now)
+    {
+        string file = Path.Combine(root, "limits.json");
+        var ledger = AccountLedger.Load(file);
+        var cap = new Limit(now + 3600, 300, 100, a.Plan, a.Stamp, 7);
+        var day = cap with
+        {
+            Minutes = 1440,
+            Reset = now + 7200,
+            Used = 10
+        };
+        int owner = ledger.Observe("alpha", a, new()
+        {
+            a, cap, day, cap with { Stamp = a.Stamp - 1, Used = 1 }, cap with { Plan = "plus" },
+            cap with { Minutes = 1 }, cap with { Used = double.NaN }, cap with { Reset = a.Stamp }
+        });
+        int other = ledger.Observe("beta", b with
+        {
+            Used = 100
+        });
+        ledger = AccountLedger.Load(file);
+        var saved = ledger.SavedLimits(owner, a, now);
+        string original = File.ReadAllText(file);
+        string badCap = original.Replace("\"Minutes\":300", "\"Minutes\":0");
+        File.WriteAllText(file, badCap);
+        var corrupt = AccountLedger.Load(file);
+        Check(!corrupt.IsAvailable && !corrupt.EnsureStored() && File.ReadAllText(file) == badCap,
+            "an unreadable constraint cannot silently release quota or overwrite the ledger");
+        File.WriteAllText(file, original);
+        Check(saved.Count == 2 && saved.All(q => q.Cards == null && ledger.SyncedLimit(owner, q)) &&
+            saved.Single(q => q.Minutes == 300).Left == 0 && ledger.SavedLimits(other, b, now).Count == 0 &&
+            ledger.SavedLimits(owner, a with
+            {
+                Plan = "plus"
+            }, now).Count == 0 &&
+            ledger.SavedLimits(owner, a, a.Stamp - 1).Count == 0 && ledger.Links.Count == 2 &&
+            ledger.Matches(cap).Count == 0 && ledger.Periods(Array.Empty<Limit>(), now).Count == 2,
+            "retain verified limits across switch and restart, never create extra ownership links");
+        ledger.BindWindows(new[] { a, b }, null, now);
+        long revision = ledger.Revision;
+        var refreshed = a with
+        {
+            Stamp = now - 80,
+            Used = 46
+        };
+        var partial = cap with
+        {
+            Stamp = refreshed.Stamp,
+            Used = 75
+        };
+        Check(ledger.Observe("alpha", refreshed, new() { partial, refreshed }) == owner &&
+            ledger.Observe("alpha", a, new() { a, cap }) == owner && ledger.Revision == revision &&
+            ledger.SavedLimits(owner, a, now).Count == 2 && ledger.SavedLimits(owner, a, now).First().Used == 75 &&
+            ledger.Matches(a).Single().Snapshot.Used == 46, "poll changes snapshots without invalidating task ownership");
+        var local = cap with
+        {
+            Stamp = now - 1,
+            Reset = cap.Reset + 12
+        };
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Check(ledger.RememberLimits(owner, refreshed, new() { partial, local with { Reset = cap.Reset + 40 } }) &&
+                !ledger.SaveFailed && !ledger.RememberLimits(other, refreshed, new() { local }),
+                "replayed, unrelated and wrong-owner readings cannot write the ledger");
+            Check(!ledger.RememberLimits(owner, refreshed, new() { local }) && ledger.SaveFailed &&
+                ledger.SavedLimits(owner, a, now).First().Used == 75, "locked cap updates cannot leak");
+        }
+        Check(ledger.RememberLimits(owner, refreshed, new() { local }) && !ledger.SaveFailed &&
+            ledger.Revision == revision, "same-cycle verified event can update the cap independently");
+        ledger = AccountLedger.Load(file);
+        var latest = ledger.SavedLimits(owner, a, now).First();
+        Check(latest.Left == 0 && latest.Reset == cap.Reset && !ledger.SyncedLimit(owner, latest) &&
+            ledger.SavedLimits(owner, a, cap.Reset).Single().Minutes == 1440 &&
+            ledger.SavedLimits(owner, a, day.Reset).Count == 0, "local cap provenance and exact independent expirations");
+        ledger.Observe(null, refreshed with
+        {
+            Stamp = now
+        }, new() { partial });
+        Check(!ledger.RememberLimits(owner, refreshed, new() { local with { Stamp = now, Used = 0 } }) &&
+            ledger.SavedLimits(owner, a, now).First().Left == 0, "unverified data cannot release a cap");
+        Check(ledger.Observe("alpha", a with
+        {
+            Stamp = day.Reset
+        }) == owner &&
+            AccountLedger.Load(file).Limits.Count == 0, "expired caps are pruned on a successful poll");
     }
 }

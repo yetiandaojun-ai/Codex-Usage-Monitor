@@ -266,6 +266,8 @@ public partial class Dashboard
                 import.IsChecked = false;
             }
             bool changed = CliLocator.Selected != approved;
+            if (changed && book != null)
+                CancelQuota();
             var previous = (prefs.ProfileId, prefs.LocalAccess, prefs.HistoryOnly, prefs.CodexExecutable ?? "");
             prefs.Approve(Paths.ProfileId, approved);
             if (!profileReady && !prefs.Save())

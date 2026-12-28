@@ -46,9 +46,15 @@ public partial class Dashboard
     const int MiniRows = 4, MiniRowHeight = 54;
     // Keep the floating surface dark for white labels while carrying the user's accent.
     static string MiniChoiceTint => UiStyle.Hex(UiStyle.Mix(UiStyle.HeroStart, UiStyle.Accent, .25));
-    // Local history has no live quota. Show saved accounts instead without
-    // overwriting the user's preferred view for the next connected session.
-    int MiniMode => FloatCompact ? 1 : HistoryOnly || prefs.MiniMulti ? 2 : 0;
+    // History-only choices survive opening and closing the popup, but must
+    // never overwrite the view to restore when quota access is re-enabled.
+    int? historyMiniMode;
+    bool? historyFloatHover;
+    int OnlineMiniMode => prefs.MiniCompact ? 1 : prefs.MiniMulti ? 2 : 0;
+    int MiniSelection => HistoryOnly ? historyMiniMode ?? (prefs.MiniCompact ? 1 : 2) : OnlineMiniMode;
+    int ExpandedMiniMode => HistoryOnly ? 2 : 0;
+    int MiniMode => floatExpanded && MiniSelection == 1 ? ExpandedMiniMode : MiniSelection;
+    bool FloatHover => HistoryOnly ? historyFloatHover ?? prefs.FloatHover : prefs.FloatHover;
     int miniRange, miniPage, miniRowCount = 1, displayedMiniPage;
     bool MiniValues => prefs.ShowMiniTokens || prefs.ShowMiniCost;
     double MiniFactor => double.IsFinite(prefs.FloatScale) ? Math.Clamp(prefs.FloatScale, .85, 1.25) : 1;
@@ -71,6 +77,7 @@ public partial class Dashboard
     FrameworkElement miniSmallTimer = null!, miniReset = null!, miniTokenBlock = null!, miniCostBlock = null!, miniRateBlock = null!, miniForecastBlock = null!, miniPagination = null!, miniStatusGroup = null!;
     RadioButton miniMeter = null!, miniCycle = null!;
     Limit? miniDisplayed;
+    bool miniWaiting;
     long miniNextExpiry = long.MaxValue;
     Ellipse miniIndicator = null!, miniSmallDot = null!;
     bool? miniPinned;
@@ -99,17 +106,23 @@ public partial class Dashboard
         Height = MiniHeight;
         Mini();
     }
-    void SetMiniMode(int index)
+    void ChooseMiniMode(int index)
     {
-        if (index is < 0 or > 2)
-            return;
-        bool compact = index == 1, multi = index == 2;
-        if (compact == prefs.MiniCompact && multi == prefs.MiniMulti)
-            return;
-        prefs.MiniCompact = compact;
-        prefs.MiniMulti = multi;
+        if (HistoryOnly)
+            historyMiniMode = index;
+        else
+        {
+            prefs.MiniCompact = index == 1;
+            prefs.MiniMulti = index == 2;
+        }
         if (index == 2)
             miniPage = 0;
+    }
+    void SetMiniMode(int index)
+    {
+        if (index is < 0 or > 2 || HistoryOnly && index == 0 || MiniSelection == index)
+            return;
+        ChooseMiniMode(index);
         Save();
         if (!mini)
             return;
@@ -118,7 +131,7 @@ public partial class Dashboard
         else
             FitMiniView();
     }
-    void ToggleMiniSize() => SetMiniMode(prefs.MiniCompact ? 0 : 1);
+    void ToggleMiniSize() => SetMiniMode(MiniSelection == 1 ? ExpandedMiniMode : 1);
     void SelectMiniRange(int index)
     {
         if (!mini || index < 0 || index > 2 || index == miniRange || index == 2 && CurrentMeasurement == null)
@@ -164,15 +177,17 @@ public partial class Dashboard
         if (!mini || miniLayout == null)
             return;
         bool unverified = CheckingIdentity;
-        var limits = unverified || HistoryOnly ? new List<Limit>() : ActiveLimits();
+        bool pending = AwaitingQuota;
+        var limits = unverified || HistoryOnly || pending ? new List<Limit>() : ActiveLimits();
         var q = MiniLimits.Tightest(limits, Now);
         int mode = MiniMode;
         bool stale = HasReadIssue || !HistoryOnly && (offline || q == null || accountOverlap);
-        bool updating = manualRefresh || !HistoryOnly && (getting || refreshPending);
+        bool updating = manualRefresh || !HistoryOnly && (getting || pending && !offline);
         string color = stale ? "#FFCA87" : updating ? "#9CD0FF" : HistoryOnly ? MiniMuted : MiniAccent;
         long stamp = q?.Stamp ?? 0;
         string message = HistoryOnly ? T("仅本机历史 · 扫描于 ", "Local history only · Scanned ") + Clock(lastCheck) :
             unverified ? T("登录身份待确认。已保存的账号仅显示各自的快照。", "Sign-in unverified. Only saved account snapshots are shown.") :
+            pending ? PendingForecast.Detail :
             T("额度 ", "Quota ") + DateLabel(stamp) + T("    本机 ", "    Local ") + Clock(lastCheck);
         if (HistoryOnly && fetchFailed)
             message += T("\n本机记录读取失败，正在重试。", "\nLog scan failed. Retrying.");
@@ -180,8 +195,9 @@ public partial class Dashboard
             message += T("\n同步异常，当前数值可能已过时。", "\nSync failed. Values may be out of date.");
         if (errors > 0)
             message += T($"\n{errors} 处读取异常，统计可能不完整。", $"\n{errors} log errors. Usage may be incomplete.");
-        if (refresh || miniDisplayed != q || Now >= miniNextExpiry)
+        if (refresh || miniWaiting != pending || miniDisplayed != q || Now >= miniNextExpiry)
         {
+            miniWaiting = pending;
             miniDisplayed = q;
             miniNextExpiry = limits.Count == 0 ? long.MaxValue : limits.Min(l => l.Reset);
             UpdateMiniBalance(q, limits, mode);
@@ -189,7 +205,8 @@ public partial class Dashboard
         if (mode == 1)
         {
             miniSmallDot.Fill = B(color);
-            miniSmallTime.Text = HistoryOnly ? Clock(lastCheck) : q == null ? T("待同步", "Pending") : offline ? T("上次快照", "Snapshot") : MiniSpan(q.Reset - Now);
+            miniSmallTime.Text = HistoryOnly ? Clock(lastCheck) : pending && offline ? T("离线", "Offline") :
+                q == null ? T("待同步", "Pending") : offline ? T("上次快照", "Snapshot") : MiniSpan(q.Reset - Now);
             miniSmallTimer.ToolTip = q == null ? message : T("预计 " + When(q.Reset) + " 重置\n", "Reset expected " + When(q.Reset) + "\n") + message;
             return;
         }
@@ -197,14 +214,14 @@ public partial class Dashboard
         if (mode == 0)
         {
             var other = MiniLimits.Tightest(limits.Where(l => !l.Same(q)), Now);
-            miniQuota.Text = q == null ? T("额度剩余", "remaining") : MiniLimits.Scope(q) +
+            miniQuota.Text = pending ? PendingForecast.Detail : q == null ? T("额度剩余", "remaining") : MiniLimits.Scope(q) +
                 (q.Left == 0 ? T(" · 受限", " · Blocked") : offline ? T(" · 快照", " snapshot") : T("额度剩余", " left")) +
                 (other == null ? "" : "\n" + MiniLimits.Scope(other) + " " + QuotaPercent(other.Left));
             miniTime.Text = q == null ? "—" : Duration(q.Reset - Now);
         }
         string busy = HistoryOnly ? T("扫描中…", "Scanning…") : T("同步中…", "Syncing…");
         miniStatus.Text = unverified ? T("身份待确认", "Unverified") : HasReadIssue ? T("读取异常", "Log error") :
-            updating ? busy : HistoryOnly ? T("仅本机历史", "Local history only") : q == null ? T("待同步", "Pending") :
+            updating ? busy : HistoryOnly ? T("仅本机历史", "Local history only") : pending && offline ? T("离线", "Offline") : q == null ? T("待同步", "Pending") :
             offline ? T("离线快照", "Offline") : accountOverlap ? T("周期冲突", "Conflict") : !ready ? T("统计中…", "Loading…") : Clock(stamp);
         miniStatus.Foreground = B(stale ? color : MiniMuted);
         miniStatusGroup.ToolTip = message;
@@ -271,7 +288,7 @@ public partial class Dashboard
             miniPinButton.Background = B(Topmost ? "#295064" : Clear);
             MiniHint(miniPinButton, Topmost ? T("取消置顶", "Unpin") : T("置顶", "Pin"));
         }
-        MiniHint(miniSizeButton, prefs.MiniCompact ? T("保持展开", "Keep expanded") : T("切换到单行极简模式", "Switch to compact view"));
+        MiniHint(miniSizeButton, MiniSelection == 1 ? T("保持展开", "Keep expanded") : T("切换到单行极简模式", "Switch to compact view"));
         UpdateMiniSync(true);
     }
     void UpdateMiniBalance(Limit? q, List<Limit> limits, int mode)
@@ -330,7 +347,7 @@ public partial class Dashboard
         Totals? sum = !available || !MiniValues ? null : miniRange switch
         {
             1 => ConfirmedToday(),
-            2 when meter != null => Totals.Sum(currentRows.Where(x => x.Time >= meter.Start && x.Time < meter.Until(now)).ToList(), tariff, now, 0),
+            2 when meter != null => Totals.Sum(JobEntries(meter, now), tariff, now, 0),
             _ => currentSum
         };
         miniTokens.Text = sum == null ? "—" : Num(sum.All);
@@ -350,7 +367,7 @@ public partial class Dashboard
         miniLive.RowDefinitions[3].Height = new GridLength(prefs.ShowMiniForecast ? 35 : 0);
         miniRateBlock.Visibility = prefs.ShowMiniSpeed ? Visibility.Visible : Visibility.Collapsed;
         miniForecastBlock.Visibility = prefs.ShowMiniForecast ? Visibility.Visible : Visibility.Collapsed;
-        if (!prefs.ShowMiniSpeed && !prefs.ShowMiniForecast)
+        if (!prefs.ShowMiniSpeed && !prefs.ShowMiniForecast && !AwaitingQuota)
             return;
         // Local token rates are accounting-cycle metrics. Never reuse its
         // percentage slope or remaining-token forecast for a different window.
@@ -358,6 +375,16 @@ public partial class Dashboard
         Pace? pace = available && (prefs.ShowMiniSpeed || sameCycle) ? CurrentPace() : null;
         miniTokenRate.Text = pace == null ? T("— Token/分", "— tokens/min") : Num(pace.TokensPerMinute) + T(" Token/分", " tokens/min");
         miniDollarRate.Text = pace == null ? T("— / 小时", "— / hr") : PaceCost(pace) + T(" / 小时", " / hr");
+        miniRateBlock.ToolTip = T("按本轮最近 15 分钟的本机用量折算，时段切换不影响速度。\n", "Rates cover up to 15 minutes of this cycle, independent of the selected range.\n") +
+            (AwaitingQuota ? PendingForecast.Detail : pace?.Hint);
+        if (AwaitingQuota)
+        {
+            miniUsageRate.Text = "";
+            miniForecast.Text = PendingForecast.Title;
+            miniForecast.Foreground = B("#FFCB86");
+            miniForecastBlock.ToolTip = PendingForecast.Detail;
+            return;
+        }
         bool stale = offline || fetchFailed || !sameCycle || pace == null;
         miniUsageRate.Text = !stale && pace?.QuotaPerHour is { } perHour ? T($"{perHour:0.##} 个百分点/时", $"{perHour:0.##} pp/h") : "";
         bool early = false;
@@ -384,7 +411,6 @@ public partial class Dashboard
         miniForecast.Foreground = B(early ? "#FFCB86" : MiniAccent);
         miniForecastBlock.ToolTip = stale || q?.Left <= 0 || pace == null ? miniForecast.Text :
             T("右侧速度为每小时消耗的额度百分点。\n", "pp/h = percentage points of quota used per hour.\n") + pace.Hint + (pace.TokensLeft is long tokens ? T("\n预计还可用 " + Num(tokens) + " Token", "\nEst. " + Num(tokens) + " tokens left") : "");
-        miniRateBlock.ToolTip = T("按本轮最近 15 分钟的本机用量折算，时段切换不影响速度。\n", "Rates cover up to 15 minutes of this cycle, independent of the selected range.\n") + pace?.Hint;
     }
     static string RemainingTokens(double count) => T("预计可用 " + Num(count) + " Token", "Est. " + Num(count) + " tokens available");
     void UpdateMiniGauge(MiniGauge gauge, ResourceSlot slot, Limit? q)
@@ -392,11 +418,12 @@ public partial class Dashboard
         gauge.Row.Visibility = q == null ? Visibility.Collapsed : Visibility.Visible;
         if (q == null)
             return;
-        string ink = slot.IsExpired ? "#91A5C1" : slot.Conflict ? "#FFCB86" : QuotaInk(q.Left);
+        bool hidden = slot.RefreshPending || slot.IsExpired;
+        string ink = hidden ? "#91A5C1" : slot.Conflict ? "#FFCB86" : QuotaInk(q.Left);
         gauge.Scope.Text = MiniLimits.Scope(q);
-        gauge.Value.Text = slot.IsExpired ? "—" : QuotaPercent(q.Left);
+        gauge.Value.Text = hidden ? "—" : QuotaPercent(q.Left);
         gauge.Value.Foreground = B(ink);
-        FillMiniBar(gauge.Bar, slot.IsExpired ? null : q, ink);
+        FillMiniBar(gauge.Bar, hidden ? null : q, ink);
         if (gauge.Bar.Parent is Grid track)
             track.ToolTip = AccountWindowHint(slot, q);
     }
@@ -439,22 +466,24 @@ public partial class Dashboard
             UpdateMiniGauge(line.Secondary, slot, slot.Other);
             string source = slot.IsCurrent ? T("当前", "Live") : slot.SignedIn ? T("离线快照", "Offline") :
                 slot.Period.Automatic ? T("快照", "Saved") : T("手动归属", "Manual");
-            line.Source.Text = slot.IsExpired ? T("已到期", "Expired") : slot.Conflict ? T("周期冲突", "Conflict") :
+            line.Source.Text = slot.RefreshPending ? T("额度待更新", "Quota pending") :
+                slot.IsExpired ? T("已到期", "Expired") : slot.Conflict ? T("周期冲突", "Conflict") :
                 slot.Blocked ? source + T(" · 受限", " · Blocked") : source;
-            string tone = slot.IsExpired || slot.Conflict ? "#FFCB86" : slot.Blocked ? "#FFAC91" :
+            string tone = slot.RefreshPending || slot.IsExpired || slot.Conflict ? "#FFCB86" : slot.Blocked ? "#FFAC91" :
                 slot.IsCurrent ? MiniAccent : slot.SignedIn ? "#FFCB86" : MiniMuted;
             line.Source.Foreground = line.Dot.Fill = B(tone);
             line.Time.Text = slot.IsCurrent ? Clock(q.Stamp) : q.Stamp.Local().ToString("MM/dd HH:mm", US);
             string estimate = slot.IsExpired || slot.Conflict ? T("未计入合计", "Excluded from total") :
                 slot.TokensLeft is long left ? RemainingTokens(left) : T("该窗口样本不足，未计入合计", "Too few readings for this window. Excluded from total.");
             MiniHint(line.Button, slot.Person.Name + " · " + line.Plan.Text + " · " + line.Source.Text + "\n" +
-                AccountWindowHint(slot, q) + (slot.Other == null ? "" : "\n" + AccountWindowHint(slot, slot.Other)) + "\n" + estimate);
+                (slot.RefreshPending ? PendingForecast.Detail :
+                AccountWindowHint(slot, q) + (slot.Other == null ? "" : "\n" + AccountWindowHint(slot, slot.Other)) + "\n" + estimate));
         }
         int included = totals.WithTokens.Count;
-        miniAggregate.Text = included > 0 ? RemainingTokens((double)totals.Tokens) :
+        miniAggregate.Text = totals.RefreshPending ? PendingForecast.Detail : included > 0 ? RemainingTokens((double)totals.Tokens) :
             slots.Count == 0 ? T("暂无可汇总的账号", "No accounts to total") :
             totals.Eligible.Count == 0 ? T("暂无有效周期", "No eligible quota cycles") : T("样本不足，暂无法估算", "More data needed");
-        miniSource.Text = slots.Count == 0 ? "" :
+        miniSource.Text = slots.Count == 0 || totals.RefreshPending ? "" :
             T($"计入 {included}/{slots.Count}", $"{included}/{slots.Count} included") +
             (included > 0 && totals.Missing > 0 ? T($" · {totals.Missing} 个样本不足", $" · {totals.Missing} need data") :
             totals.Saved > 0 ? T($" · {totals.Saved} 个快照", $" · {totals.Saved} saved") : "");
@@ -496,7 +525,7 @@ public partial class Dashboard
         miniSmallRail = MiniTrack(out miniSmallBar, 5);
         miniSmallTime = Txt("", 12, MiniMuted);
         miniSmallTimer = Row(Icon("time", MiniMuted, 13), Pad(miniSmallTime, 4));
-        var grow = ButtonEl(Row(Txt(T("展开", "Expand"), 12, W, true), Pad(Icon("drop", W, 13), 4)), () => SetMiniMode(0), T("展开悬浮窗", "Expand floating window"), MiniChoiceTint, 7, 0);
+        var grow = ButtonEl(Row(Txt(T("展开", "Expand"), 12, W, true), Pad(Icon("drop", W, 13), 4)), () => SetMiniMode(ExpandedMiniMode), T("展开悬浮窗", "Expand floating window"), MiniChoiceTint, 7, 0);
         grow.Height = 28;
         var gear = MiniTool("settings", T("悬浮窗设置", "Floating window settings"), FloatSettings);
         var balance = new Viewbox { Child = miniSmallValue, StretchDirection = StretchDirection.DownOnly, MaxWidth = English ? 95 : 93 };
@@ -681,20 +710,31 @@ public partial class Dashboard
             await shot("-mini-return");
             if (source is ExampleUsageSource fixture && !fixture.LocalOnly)
             {
+                var oldMode = historyMiniMode;
                 try
                 {
                     fixture.LocalOnly = true;
+                    historyMiniMode = null;
                     FitMiniView();
                     await shot("-mini-local");
                     StateTests.Check(MiniMode == 2 && miniModes.Visibility == Visibility.Collapsed && !prefs.MiniMulti &&
                         miniDisplayed == null && ResourceSlots().All(s => !s.SignedIn) &&
                         miniRefresh.ToolTip?.ToString()?.Contains(RefreshText) == true, "local history shows only saved accounts and offers a scan");
+                    var choices = CheckFloatSettings();
+                    choices[0].IsChecked = true;
+                    StateTests.Check(MiniMode == 1 && miniSmallRail.Visibility == Visibility.Hidden && OnlineMiniMode == 0,
+                        "local compact selection keeps live preference");
+                    ToggleMiniSize();
+                    StateTests.Check(MiniMode == 2 && CheckFloatSettings()[1].IsChecked == true && OnlineMiniMode == 0,
+                        "expanded local view and settings both show snapshots");
                 }
                 finally
                 {
+                    historyMiniMode = oldMode;
                     fixture.LocalOnly = false;
                     FitMiniView();
                 }
+                StateTests.Check(MiniMode == 0 && CheckFloatSettings()[0].IsChecked == true, "live preference restored after local history");
             }
             miniPage = 0;
             prefs.FloatScale = .85;

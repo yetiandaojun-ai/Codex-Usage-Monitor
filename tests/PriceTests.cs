@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 
 namespace UsageDesk;
 
@@ -18,7 +19,8 @@ internal static class PriceTests
         // Always use the bundled card for published-rate tests, never a user's edited prices.
         var rates = Tariff.Load(location: path);
         Check(rates.UsingEmbedded && rates.Warning is null, "portable release");
-        LogEventTests.Run(rates);
+        LogEventTests.Run(rates, dir);
+        LargeContexts(rates);
         var shortRun = new Entry("price-test", 1800000000, "gpt-6.3-astra", "default", "medium",
             272000, 230000, 0, 900, 300, null, false);
         var longer = shortRun with
@@ -109,5 +111,100 @@ internal static class PriceTests
             if (File.Exists(path))
                 File.Delete(path);
         }
+    }
+
+    static void LargeContexts(Tariff rates)
+    {
+        const long now = 1800000000;
+        const string model = "gpt-6.3-astra";
+        const int cap = 512 * 1024;
+        string Line(string type, object payload, long at = now) =>
+            JsonSerializer.Serialize(new
+            {
+                type,
+                timestamp = DateTimeOffset.FromUnixTimeSeconds(at),
+                payload
+            }) + "\n";
+        string Context(int n) => Line("turn_context", new
+        {
+            model,
+            developer_instructions = new string('x', n),
+            service_tier = "standard"
+        });
+        var fast = Line("turn_context", new
+        {
+            model,
+            service_tier = "fast"
+        });
+        var usage = Line("token_usage_record", new
+        {
+            usage = new
+            {
+                input_tokens = 100000,
+                output_tokens = 0
+            }
+        });
+        var chunk = new byte[8191];
+        var line = new byte[cap];
+        Segment Replay(string data)
+        {
+            var s = new Segment();
+            using var input = new MemoryStream(Encoding.UTF8.GetBytes(data));
+            s.Append(input, "billing", now - 3600, chunk, line);
+            return s;
+        }
+        foreach (int size in new[] { cap - 1, cap, cap + 1 })
+        {
+            var context = Context(size + 1 - Context(0).Length);
+            var s = Replay(fast + context + usage);
+            if (s.Invalid != 0 || s.Rows.Count != 1 || s.Rows[0].Tier != "standard" || rates.Estimate(s.Rows[0])?.USD != .80m)
+                throw new InvalidOperationException("Pricing: standard override near line boundary " + size);
+        }
+        var partial = fast + Context(cap);
+        var split = Replay(partial[..^20]);
+        if (split.Tier != "fast" || split.ResumeOffset <= split.Offset)
+            throw new InvalidOperationException("Pricing: unfinished context committed before newline");
+        using (var completed = new MemoryStream(Encoding.UTF8.GetBytes(partial + usage)))
+        {
+            completed.Position = split.ResumeOffset;
+            split.Append(completed, "billing", now - 3600, chunk, line);
+        }
+        if (split.Invalid != 0 || split.Rows.Count != 1 || rates.Estimate(split.Rows[0])?.USD != .80m)
+            throw new InvalidOperationException("Pricing: resumed standard override");
+        var huge = new string('y', cap + 1);
+        var settings = Line("event_msg", new
+        {
+            thread_settings = new
+            {
+                model,
+                service_tier = "standard",
+                description = huge
+            },
+            type = "thread_settings_applied"
+        });
+        var updated = Replay(fast + settings + usage.Replace("\"usage\"", "\"note\":\"" + huge + "\",\"usage\""));
+        if (updated.Invalid != 0 || updated.Rows.Count != 1 || rates.Estimate(updated.Rows[0])?.USD != .80m)
+            throw new InvalidOperationException("Pricing: large settings and usage");
+        foreach (var invalid in new[]
+        {
+            Line("turn_context", new { model, service_tier = huge }),
+            settings.Replace("\"standard\"", "false"),
+            settings.Replace("\"standard\"", "\"\\uD800\"")
+        })
+        {
+            var s = Replay(fast + invalid + usage);
+            if (s.PricingWarnings != 1 || s.Invalid != 1 || s.Rows.Count != 1 || s.Rows[0].Tier != "unknown" || rates.Estimate(s.Rows[0]) != null)
+                throw new InvalidOperationException("Pricing: retain tokens without stale Fast tier");
+        }
+        var damaged = Replay(fast + Context(cap).Replace("\"standard\"", "xxx") + usage);
+        if (damaged.Invalid != 1 || damaged.PricingWarnings != 0 || damaged.Rows.Count != 1 || rates.Estimate(damaged.Rows[0]) != null)
+            throw new InvalidOperationException("Pricing: unreadable context clears inherited prices and remains a coverage fault");
+        var stale = Replay(Line("turn_context", new
+        {
+            model,
+            service_tier = false
+        }, now - 60 * 86400) + Context(0) + usage);
+        if (stale.PricingWarnings != 1 || stale.Invalid != 1 || stale.Rows.Count != 1 || rates.Estimate(stale.Rows[0])?.USD != .80m)
+            throw new InvalidOperationException("Pricing: stale context is a price warning only");
     }
 }

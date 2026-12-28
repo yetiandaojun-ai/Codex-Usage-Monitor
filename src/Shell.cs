@@ -9,7 +9,9 @@ using System.Windows.Threading;
 namespace UsageDesk;
 public partial class Dashboard
 {
-    string SpanLabel => viewing == null ? T("等待额度数据", "Waiting for quota") : to <= from ? T("该时段不在所选周期内", "Outside this cycle") : DateLabel(AccountCalendar ? from : Math.Max(viewing.Start, from)) + "  —  " + DateLabel(to - 1);
+    long DisplayedStart => viewing == null || AccountCalendar || MeasuringHere ? from :
+        Math.Min(Math.Max(viewing.Start, from), range.Count == 0 ? long.MaxValue : range[0].Time);
+    string SpanLabel => viewing == null ? T("等待额度数据", "Waiting for quota") : to <= from ? T("该时段不在所选周期内", "Outside this cycle") : DateLabel(DisplayedStart) + "  —  " + DateLabel(to - 1);
     void Maximize()
     {
         if (mini)
@@ -112,7 +114,7 @@ public partial class Dashboard
         body = new Border { Padding = Sp(21, 0, 21, 0) };
         scroller = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, CanContentScroll = false };
         container = new Border();
-        var host = Rows("62 a * 37", header, container, scroller, BarStatus());
+        var host = Rows("62 a * a 37", header, container, scroller, ActionFeedback(), BarStatus());
         compactNav = CompactNavigation;
         layout = Col(compactNav ? "72 *" : "180 *", nav, host);
         Root.Children.Add(layout);
@@ -198,7 +200,7 @@ public partial class Dashboard
         m.BorderBrush = B(Line);
         plan = Txt(Active()?.Title ?? "Codex", 13, Ink, true);
         var badge = Box(Icon("pulse", Teal, 19), Aqua, 11, 8);
-        var a = ButtonEl(compactNav ? badge : Row(badge, Pad(Stack(plan, Txt(T("用量助手  3.3.1", "Monitor  3.3.1"), 11.5, Sub)), 9)), Diagnostics, T("套餐与同步状态", "Plan and sync status"), Clear, 4, 3);
+        var a = ButtonEl(compactNav ? badge : Row(badge, Pad(Stack(plan, Txt(T("用量助手  3.4.0", "Monitor  3.4.0"), 11.5, Sub)), 9)), Diagnostics, T("套餐与同步状态", "Plan and sync status"), Clear, 4, 3);
         a.HorizontalContentAlignment = compactNav ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         var navigator = new ScrollViewer { Content = panel, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, Focusable = false };
         navigator.SizeChanged += (_, _) =>
@@ -242,7 +244,7 @@ public partial class Dashboard
         var q = Active();
         var badge = ConnectionBadge(q);
         var head = Col("* a", Row(Mid(Mark()), Pad(Stack(Txt(T("数据同步", "Data sync"), 17, Ink, true),
-            Txt(T("Codex 用量助手  3.3.1", "Codex Usage Monitor  3.3.1"), 12, Sub)), 10)), Chip(badge.Text, badge.Color, badge.Fill));
+            Txt(T("Codex 用量助手  3.4.0", "Codex Usage Monitor  3.4.0"), 12, Sub)), 10)), Chip(badge.Text, badge.Color, badge.Fill));
         var panel = Stack(head);
         FrameworkElement Stat(string label, string value, string? color = null)
         {
@@ -264,6 +266,10 @@ public partial class Dashboard
             Stat(T("最近计入", "Latest request"), currentSum.Latest > 0 ? DateLabel(currentSum.Latest) : T("本轮暂无记录", "No records this cycle")),
             Stat(T("待确认记录", "Pending records"), pendingText, unknown > 0 ? Warm : Teal), Stat(T("日志读取状态", "Local logs"), fetchFailed ? T("读取失败，正在重试", "Read failed · Retrying") :
                 errors > 0 ? T($"{N(errors)} 处异常", $"{N(errors)} errors") : T("正常", "OK"), HasReadIssue ? Warm : Teal));
+        if (book != null && book.PricingWarnings > 0)
+            logs.Children.Add(Stat(T("计价字段异常", "Pricing warnings"), N(book.PricingWarnings), Warm));
+        if (book != null && book.CounterConflicts > 0)
+            logs.Children.Add(Stat(T("用量冲突", "Conflicting totals"), T($"{N(book.CounterConflicts)} 笔未计入", $"{N(book.CounterConflicts)} excluded"), Warm));
         panel.Children.Add(Pad(PanelCard(logs, 14), 0, 10));
         var rates = Stack(Stat(T("价格表", "Rate card"), (tariff.UsingEmbedded ? T("内置", "Built-in") : T("本地", "Local")) + "  ·  " + tariff.Date + "  ·  " + tariff.Models.Count + T(" 种模型", " models")),
            Stat(T("参考汇率", "Exchange rate"), "USD / CNY    " + tariff.UsdCny.ToString("0.####", US)),
@@ -453,7 +459,7 @@ public partial class Dashboard
             DailyTools();
             return;
         }
-        if (page < 3 && picked == null && (CheckingIdentity || disconnected))
+        if (page < 3 && picked == null && (CheckingIdentity || AwaitingPrimary || disconnected))
         {
             container.Child = null;
             return;
@@ -526,7 +532,7 @@ public partial class Dashboard
         clock = null;
         Toolbar();
         UpdateStatus();
-        if (!force && !ViewConflict && (picked != null || accountId > 0) && ready && page == 1 && viewing != null && inspect == null && sessionRefresh != null && sessionSearch?.IsLoaded == true)
+        if (!force && !ViewConflict && (picked != null || accountId > 0 && !AwaitingPrimary) && ready && page == 1 && viewing != null && inspect == null && sessionRefresh != null && sessionSearch?.IsLoaded == true)
         {
             sessionRefresh();
             UpdateStatus();
@@ -534,7 +540,7 @@ public partial class Dashboard
             restorePageDraft();
             return;
         }
-        if (!force && !ViewConflict && (picked != null || accountId > 0) && ready && page == 0 && overviewRefresh != null && viewing != null && body.Child?.IsVisible == true)
+        if (!force && !ViewConflict && (picked != null || accountId > 0 && !AwaitingPrimary) && ready && page == 0 && overviewRefresh != null && viewing != null && body.Child?.IsVisible == true)
         {
             overviewRefresh();
             FollowSegment(focused);
@@ -551,6 +557,19 @@ public partial class Dashboard
         {
             exportList = new();
             body.Child = IdentityPanel();
+        }
+        else if (page < 3 && picked == null && AwaitingPrimary)
+        {
+            exportList = new();
+            string state = live is { } balance ? OtherQuotaLabel(balance) + " · " + ResetLabel(balance) :
+                T("额度周期已结束", "The last window has ended");
+            var guide = PanelCard(Stack(Txt(PendingForecast.Title, 17, Ink, true), Pad(AccountNote(state), 0, 8),
+                Pad(AccountNote(T("等待新周期额度确认后再显示本轮用量，历史记录仍可查看。",
+                    "This cycle will appear after its balance is verified. History remains available.")), 0, 7, 0, 15),
+                Row(ActionButton(T("重新同步", "Sync again"), Manual, "refresh", true),
+                    Pad(ActionButton(T("周期历史", "History"), ReturnHistory, "clock"), 10))), 22);
+            guide.VerticalAlignment = VerticalAlignment.Top;
+            body.Child = Pad(guide, 0, 16);
         }
         else if ((!ready && page != 4) || (page is 0 or 1 or 2 && disconnected && waitingLive))
         {

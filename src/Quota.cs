@@ -103,7 +103,7 @@ static class Quota
             {
                 try
                 {
-                    if (aborted == 0)
+                    if (Volatile.Read(ref aborted) == 0)
                     {
                         // All writes are already flushed. A broken stdin must not
                         // prevent termination of a child that ignores EOF.
@@ -131,13 +131,14 @@ static class Quota
     internal static async Task<(Limit Reading, string? Identity, List<Limit> Windows)> Run(
         IChannel channel, CancellationToken shutdown, string? salt, TimeSpan timeout)
     {
-        using var owned = channel;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         cts.CancelAfter(timeout);
         var ct = cts.Token;
         // Redirected Windows pipes can ignore cancellation while a read is in
-        // progress. Stop the child on the cancelling thread, even during app exit.
+        // progress. Keep the abort registration alive through Dispose as well:
+        // the child may still be waiting for input after its last reply.
         using var registration = ct.Register(channel.Abort);
+        using var owned = channel;
         try
         {
             var response = await Exchange(channel, salt, ct).WaitAsync(ct).ConfigureAwait(false);
@@ -159,6 +160,7 @@ static class Quota
         {
             ct.ThrowIfCancellationRequested();
             var json = JsonSerializer.Serialize(message);
+            ct.ThrowIfCancellationRequested();
             await channel.Input.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
             await channel.Input.FlushAsync(ct).ConfigureAwait(false);
         }
@@ -176,6 +178,7 @@ static class Quota
                 ct.ThrowIfCancellationRequested();
                 var line = await channel.Output.ReadLineAsync(ct).ConfigureAwait(false)
                     ?? throw new IOException(T("Codex 接口已断开", "Codex disconnected"));
+                ct.ThrowIfCancellationRequested();
                 if (!line.TrimStart().StartsWith('{'))
                     continue;
                 using var doc = JsonDocument.Parse(line);
@@ -209,7 +212,7 @@ static class Quota
             clientInfo = new
             {
                 name = "codex_usage_desk",
-                version = "3.3.1"
+                version = "3.4.0"
             },
             capabilities = new
             {
