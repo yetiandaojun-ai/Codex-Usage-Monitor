@@ -1,8 +1,8 @@
 # 3.4.0 安装和排错 · Installation
 
-3.4.0 为本地候选版，尚未上传或发布。以下包名仅为本地打包示例。
+从 [3.4.0 发布页](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.4.0) 下载所需的 Windows 压缩包和 `SHA256SUMS`。
 
-This local 3.4.0 candidate has not been uploaded or published. Package names below illustrate local builds.
+Download a Windows archive and `SHA256SUMS` from the [3.4.0 release](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.4.0).
 
 ## Windows x64
 

@@ -4,9 +4,9 @@
 
 A Windows desktop dashboard for Codex. See quota remaining, inspect which projects use the most tokens, and compare estimated API costs across tasks. **Independent community software.** Switch between English and Simplified Chinese at first launch or in settings.
 
-**3.4.0 local release candidate** · Windows x64 · .NET 8 WPF · [MIT](LICENSE)
+**3.4.0** · Windows x64 · .NET 8 WPF · [MIT](LICENSE)
 
-This guide describes the [3.4.0 candidate](CHANGELOG.md). It has not been uploaded or published. See the [latest public release](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/latest) for available versions, downloads and checksums.
+[Portable (includes .NET)](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v3.4.0/CodexUsageMonitor-3.4.0-win-x64-portable.zip) · [Lite](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v3.4.0/CodexUsageMonitor-3.4.0-win-x64-lite.zip) · [All downloads & checksums](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.4.0) · [Changes](CHANGELOG.md)
 
 ![Dashboard with a quota gauge, time series, cost breakdown and synthetic usage](docs/images/overview-en.png)
 

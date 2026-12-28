@@ -2,7 +2,7 @@
 
 Windows x64 · 非 OpenAI 官方应用 · Independent community tool
 
-本地候选版，尚未上传或发布。This local candidate has not been uploaded or published.
+[下载和校验文件 · Downloads and checksums](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.4.0)
 
 将独立版或轻量版完整解压，运行 **CodexUsageMonitor.exe**。可选简体中文或 English。
 

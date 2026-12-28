@@ -4,9 +4,9 @@
 
 在 Windows 桌面查看 Codex 的剩余额度、Token 消耗和 API 等值费用。可以按账号、项目、会话和任务拆分用量，也能把实时速度放在屏幕角落。
 
-**3.4.0 本地候选版** · Windows x64 · .NET 8 WPF · 简体中文 / English · [MIT 许可](LICENSE)
+**3.4.0** · Windows x64 · .NET 8 WPF · 简体中文 / English · [MIT 许可](LICENSE)
 
-3.4.0 尚未上传或发布。查看[本版变化](CHANGELOG.md)。下载和校验文件请以[公开发布页](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/latest)标明的版本为准。
+[下载独立版（自带 .NET）](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v3.4.0/CodexUsageMonitor-3.4.0-win-x64-portable.zip) · [下载轻量版](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v3.4.0/CodexUsageMonitor-3.4.0-win-x64-lite.zip) · [全部下载与校验文件](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.4.0) · [本版变化](CHANGELOG.md)
 
 本项目是独立社区工具，与 OpenAI 无隶属关系。
 

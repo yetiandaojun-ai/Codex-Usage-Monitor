@@ -1,8 +1,8 @@
 # Changelog / 更新日志
 
-## 3.4.0 · 本地候选版 / Local release candidate
+## [3.4.0](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.4.0) · Windows x64
 
-**尚未上传或发布。** 从托盘退出旧版，备份整个 `%LOCALAPPDATA%\CodexUsageMonitor` 和自定义 `rates.json`。相同 `CODEX_HOME` 下沿用 3.3.0 或 3.3.1 的档案。从 3.2.1 直接升级时，首次设置时仅在旧记录全部属于该目录的情况下勾选导入。新版保存并行额度窗口和月报来源信息，旧版回写可能丢失这些字段。避免交替运行，回退时请[还原升级前的完整备份](docs/installation.md)。
+**升级前**　从托盘退出旧版，备份整个 `%LOCALAPPDATA%\CodexUsageMonitor` 和自定义 `rates.json`。相同 `CODEX_HOME` 下沿用 3.3.0 或 3.3.1 的档案。从 3.2.1 直接升级时，首次设置时仅在旧记录全部属于该目录的情况下勾选导入。新版保存并行额度窗口和月报来源信息，旧版回写可能丢失这些字段。避免交替运行，回退时请[还原升级前的完整备份](docs/installation.md)。
 
 - **账号和请求**　逐笔核对原始读数与合并后的周期，拦截可能同时属于两个账号的请求。缺少套餐名但归属唯一的请求仍可导出。账本保存成功后才使用新编号，避免换号后误接旧轨迹。
 - **日志和费用**　同一响应的多个副本计数不一致时，两组用量均不计入已核实合计。超长日志按必要字段解析，无法识别的额度边界会停止跨批匹配。项目名损坏时保留有效请求。速度档无效时保留 Token，暂停该笔计价，避免沿用旧 Fast 费率。
@@ -13,7 +13,7 @@
 - **桌面操作**　首次连接后按实际模式更新侧栏和同步入口。操作反馈与持续异常分别显示。历史模式提供极简和账号快照，停用实时指标并保留联网偏好。
 - **构建和打包**　隔离父目录的构建设置。在线审计无法获取公告时停止构建。按版本核验并交付三个 ZIP 与一份校验清单，不覆盖已有版本目录。
 
-**This candidate has not been uploaded or published.** Exit the old version from the tray, back up the entire `%LOCALAPPDATA%\CodexUsageMonitor` folder and save any custom `rates.json`. For the same `CODEX_HOME`, 3.4.0 reuses a 3.3.0 or 3.3.1 profile. Import from 3.2.1 at first setup only if all the records belong there. Older builds can discard the new concurrent limits and monthly source information. Avoid alternating versions and [restore the full pre-upgrade backup](docs/installation.md) before rolling back.
+**Before upgrading**　Exit the old version from the tray, back up the entire `%LOCALAPPDATA%\CodexUsageMonitor` folder and save any custom `rates.json`. For the same `CODEX_HOME`, 3.4.0 reuses a 3.3.0 or 3.3.1 profile. Import from 3.2.1 at first setup only if all the records belong there. Older builds can discard the new concurrent limits and monthly source information. Avoid alternating versions and [restore the full pre-upgrade backup](docs/installation.md) before rolling back.
 
 - **Accounts**　Check each request against both its original and grouped periods. Block ambiguous ownership and allow a unique match even without a plan label. Use new account numbers only after the ledger is saved to prevent an account from inheriting another account’s history.
 - **Logs and costs**　Exclude both disputed counts when copies of one response disagree. Extract relevant fields from long events, stop matching at unreadable quota boundaries and retain valid usage despite a damaged project name. An invalid speed tier clears a previous Fast rate and keeps the tokens unpriced.
