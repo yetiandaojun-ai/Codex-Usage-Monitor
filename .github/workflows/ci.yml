@@ -54,7 +54,6 @@ jobs:
         shell: pwsh
         working-directory: v4
     env:
-      CODEX_HOME: ${{ runner.temp }}/codex-empty-v4
       PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,6 +63,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          "CODEX_HOME=$env:RUNNER_TEMP/codex-empty-v4" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.StartsWith('v4.')) {
             foreach ($manifest in @('Cargo.toml', 'core/Cargo.toml')) {
               $version = (cargo metadata --no-deps --format-version 1 --manifest-path $manifest | ConvertFrom-Json).packages[0].version
