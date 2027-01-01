@@ -34,7 +34,7 @@
   <ItemGroup>
     <!-- Keep local backup folders out of the embedded offline suite. -->
     <Compile Include="../tests/*.cs" LinkBase="Tests" />
-    <PackageReference Include="ZstdSharp.Port" Version="0.8.6" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
     <EmbeddedResource Include="rates.json" LogicalName="UsageDesk.rates.json" />
     <None Update="rates.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
