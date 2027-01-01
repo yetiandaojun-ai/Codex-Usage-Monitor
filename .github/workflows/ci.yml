@@ -42,3 +42,56 @@ jobs:
         env:
           CODEX_HOME: ${{ runner.temp }}/codex-empty
         run: ./scripts/test.ps1 -NoBuild -IncludePreview
+
+  rust:
+    name: Test the Rust desktop app and verify its archives
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: v4
+    env:
+      CODEX_HOME: ${{ runner.temp }}/codex-empty-v4
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check version and build locked dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.StartsWith('v4.')) {
+            foreach ($manifest in @('Cargo.toml', 'core/Cargo.toml')) {
+              $version = (cargo metadata --no-deps --format-version 1 --manifest-path $manifest | ConvertFrom-Json).packages[0].version
+              if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Version and ref disagree.' }
+            }
+          }
+          cargo fetch --locked
+          cargo fetch --manifest-path core/Cargo.toml --locked
+          cargo fmt --all --check
+      - name: Run offline tests with synthetic fixtures
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --release --offline --locked --bin codex-usage -- --test-threads=1
+          cargo test --release --offline --locked --manifest-path core/Cargo.toml -- --test-threads=1
+          python -B -OO -m unittest discover -s qa
+      - name: Build and validate the x64 release
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./build-release.ps1
+      - name: Retain the verified v4 archives on a release tag
+        if: startsWith(github.ref, 'refs/tags/v4.')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CodexUsageMonitor-${{ github.ref_name }}-win-x64
+          path: |
+            v4/dist/Codex-Usage-*-source.zip
+            v4/dist/Codex-Usage-*-win-x64.zip
+            v4/dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

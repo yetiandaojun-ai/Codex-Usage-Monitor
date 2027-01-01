@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        请优先使用 `--demo` 中的模拟数据复现。安全问题请按 SECURITY.md 私下报告。
-        Try to reproduce with `--demo`. For security issues, follow SECURITY.md.
+        请优先使用模拟数据复现。3.x 可使用 `--demo`，4.x 参见 v4/README.md。安全问题请按 SECURITY.md 私下报告。
+        Use synthetic data where possible (3.x demo or 4.x test fixtures). For security issues, follow SECURITY.md.
   - type: input
     id: version
     attributes:
@@ -23,6 +23,7 @@ body:
         - 演示模式 · Demo
         - 仅查看本机历史 · Local history only
         - 连接并同步 · Connect and sync
+        - 4.x 在线查额 · Online quota check
         - 多种模式或切换时 · Multiple modes or switching
         - 启动阶段或不确定 · Startup or unknown
     validations:

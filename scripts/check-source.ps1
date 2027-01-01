@@ -23,7 +23,7 @@ foreach ($file in $files) {
     $absolute = Join-Path $root $file
     if ($file -match '(?i)(^|/)(?:artifacts|[.]codex|bin|obj|cache-v\d+|preview-index|verify-index|selftest)/' -or
         $file -match '(?i)\.(exe|dll|pdb|pfx|pem|key|csv|zip|jsonl|zst|sqlite[0-9-]*|db|log)$' -or
-        ($file -match '\.json$' -and $file -notin @('global.json','src/rates.json','src/packages.lock.json'))) {
+        ($file -match '\.json$' -and $file -notin @('global.json','src/rates.json','src/packages.lock.json','v4/core/rates.json'))) {
         $problems.Add("Unexpected file in source tree: $file")
         continue
     }

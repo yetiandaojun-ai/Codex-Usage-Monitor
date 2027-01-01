@@ -1,5 +1,14 @@
 # Changelog / 更新日志
 
+## [4.0 Beta 2.1](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v4.0.0-beta.2.1) · Windows x64 · Pre-release
+
+- **会话用量**　按会话查看请求、Token、缓存、API 等值及估算的额度占比。可合并子代理，也可逐个核对每轮覆盖情况。
+- **用量与预测**　Rust 原生界面与 SQLite 增量索引。先发布已确认的本机结果，再计算预测。周窗与五小时窗分别处理。
+- **纠错与交互**　处理重复副本、缺失细分、并发写入和额度冲突。悬浮窗优先提示已耗尽窗口，支持键盘导航和读屏接口。
+- **安装**　使用单独目录。首次运行默认仅本机，在线查询可选。详情见 [4.0 使用说明](v4/README.md)。
+
+This preview introduces the native Rust client, per-session quota estimates with subagent grouping, independent forecasts and a separate local index. Extract it into its own directory. The stable release remains [3.4.0](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.4.0).
+
 ## [3.4.0](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.4.0) · Windows x64
 
 **升级前**　从托盘退出旧版，备份整个 `%LOCALAPPDATA%\CodexUsageMonitor` 和自定义 `rates.json`。相同 `CODEX_HOME` 下沿用 3.3.0 或 3.3.1 的档案。从 3.2.1 直接升级时，首次设置时仅在旧记录全部属于该目录的情况下勾选导入。新版保存并行额度窗口和月报来源信息，旧版回写可能丢失这些字段。避免交替运行，回退时请[还原升级前的完整备份](docs/installation.md)。

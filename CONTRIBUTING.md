@@ -1,5 +1,25 @@
 # Contributing / 参与开发
 
+## 4.0 Beta · Rust
+
+4.0 的应用、核心与测试均在 [v4](v4/README.md)。使用 Windows x64、Rust MSVC、Windows SDK 和 Python 3.12。请只提交合成样本，运行真实查额和本机测量需要单独选择。
+
+The Rust application, its SQLite core and synthetic tests live under `v4/`. Use a Windows x64 machine with Rust MSVC, the Windows SDK and Python 3.12. Run the following from the repository root. The offline tests do not require signing in. Never commit personal logs, local databases, settings, real account identifiers or measurement outputs.
+
+```powershell
+Set-Location v4
+cargo fetch --locked
+cargo fetch --manifest-path core/Cargo.toml --locked
+cargo fmt --all --check
+cargo test --release --offline --locked --bin codex-usage
+cargo test --release --offline --locked --manifest-path core/Cargo.toml
+python -B -OO -m unittest discover -s qa
+```
+
+For a local release build, see [the v4 guide](v4/README.md). Tags must equal `v` followed by the version in both Cargo manifests. CI tests the packaged program against synthetic data. GitHub releases are published separately.
+
+## 3.4.0 · .NET and WPF
+
 ## From a clean checkout
 
 Use Windows x64, PowerShell 7 and the [.NET SDK](https://dotnet.microsoft.com/download/dotnet/8.0) pinned to **8.0.424** in [global.json](global.json). Patch roll-forward is disabled so the SDK and linker match the dependency lock. The desktop runtime alone cannot compile WPF. Use an interactive desktop for previews. You can contribute without a Codex account.

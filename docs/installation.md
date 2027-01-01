@@ -1,4 +1,21 @@
-# 3.4.0 安装和排错 · Installation
+# Windows 安装与排错 · Installation
+
+## 4.0 Beta 2.1
+
+从[预发布页](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v4.0.0-beta.2.1)下载 `Codex-Usage-4.0-beta2.1-win-x64.zip` 和 `SHA256SUMS.txt`。在下载目录用 PowerShell 计算哈希，核对同名文件的 SHA-256。解压到可写新目录，运行 `codex-usage.exe`。运行需要 Microsoft Visual C++ x64 运行库。
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\Codex-Usage-4.0-beta2.1-win-x64.zip
+Get-Content -LiteralPath .\SHA256SUMS.txt
+```
+
+- **启动与回退**　初次扫描由日志规模决定。需要回退时，从托盘退出 4.0，再打开保留的 3.x 程序。不要覆盖旧目录或共用数据库。
+- **没有读数**　确认本机有 Codex 会话日志。在线查询需要受支持的官方客户端及有效登录。部分安装路径无法通过校验时，可以继续使用本机统计。
+- **没有预测或会话百分比**　查看样本说明。额度只有单个读数、缺少可比区间或发生冲突时会留空。切勿为恢复预测删除历史日志。
+
+Download the Windows ZIP and its matching `SHA256SUMS.txt` from the [pre-release](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v4.0.0-beta.2.1). Verify the hash above, extract to a new writable directory, then run `codex-usage.exe`. The beta requires the Microsoft Visual C++ x64 runtime. The first scan can take time. If an online check fails, confirm your official Codex installation and sign-in. Keep the 3.x folder and profile separate for rollback.
+
+## 3.4.0 安装和排错 · Installation
 
 从 [3.4.0 发布页](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v3.4.0) 下载所需的 Windows 压缩包和 `SHA256SUMS`。
 

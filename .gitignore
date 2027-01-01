@@ -71,3 +71,5 @@ desktop.ini
 *.accounts.txt
 *.v3.txt
 Codex*.txt
+
+!/v4/core/rates.json

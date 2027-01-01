@@ -1,4 +1,16 @@
-# Codex Usage Monitor 3.4.0
+# 快速上手 · Quick start
+
+## 4.0 Beta 2.1 · Windows x64
+
+[下载 ZIP](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/download/v4.0.0-beta.2.1/Codex-Usage-4.0-beta2.1-win-x64.zip) · [预发布与 SHA256SUMS.txt](https://github.com/yetiandaojun-ai/Codex-Usage-Monitor/releases/tag/v4.0.0-beta.2.1) · [使用和构建说明](v4/README.md)
+
+1. 解压到新的可写文件夹，运行 `codex-usage.exe`。首次扫描需要一些时间，后续只核对变更。
+2. 默认查看本机用量。需要查询账号时先登录官方 Codex，再到「设置」开启在线查额。
+3. 在「会话用量」选择合并或分开统计子代理。点击会话查看每一轮的估算和覆盖范围。
+
+Extract the beta into a separate writable folder and start `codex-usage.exe`. The UI is in Simplified Chinese. Online quota checks are optional. See the [English guide](README.en.md) for control names. Keep your stable installation and its data separate.
+
+## Codex Usage Monitor 3.4.0
 
 Windows x64 · 非 OpenAI 官方应用 · Independent community tool
 

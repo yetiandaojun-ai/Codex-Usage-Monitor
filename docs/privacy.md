@@ -1,5 +1,15 @@
 # 隐私与数据边界 · Privacy
 
+## 4.0 Beta 2.1
+
+4.0 默认仅在本机统计。扫描 Codex 目录内的普通与压缩日志，保存用量、时间、模型、额度窗口和去标识化编号。会话页按需只读会话索引和状态库里的标题与父子关系。标题只在内存中用于展示，预览和用户截图可包含标题。
+
+开启在线查额后，程序通过本机已登录的官方 Codex 客户端读取账号状态和额度。不会为每个会话发起在线查询。额度估算可能参考同一套餐和重置时间下的匿名记录。程序旁的 `data` 目录未加密。请勿上传、提交或分享它、原始日志或含私人信息的截图。
+
+4.0 starts in local-only mode. Usage counters and pseudonymous identifiers are stored in the unencrypted `data` folder. The sessions view reads local names and parent relationships on demand. Titles are displayed in memory and may appear in screenshots. Online checks use the signed-in official Codex client for account and quota reads. Individual session estimates are computed locally. Keep logs and data folders private.
+
+## 3.4.0 稳定版 · Stable release
+
 Codex Usage Monitor 是独立的 Windows 工具。界面里的账号额度来自 Codex，Token 和 API 等值按本机可读记录计算。它们可能覆盖不同范围。
 
 ## 运行方式

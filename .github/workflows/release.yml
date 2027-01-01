@@ -12,7 +12,9 @@ jobs:
   checks:
     uses: ./.github/workflows/ci.yml
 
+  # The reusable check builds, smoke-tests and retains the v4 archives.
   packages:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v4.') }}
     name: Build and verify Windows x64 archives
     needs: checks
     runs-on: windows-latest
